@@ -1,0 +1,3819 @@
+LLY
+TI analysis: RNA correction, linear regression, plots
+
+#MT
+#load in files and libraries
+
+
+```{r}
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+library(stringr)
+
+MT_dwnsm_filtered_for_candidates = read.csv("MT_dwnsm_filtered_for_candidates_RESULT2.csv")
+
+gene_anno = read.csv("StSt_and_U9_and_Control_info_with_different_levels_of_cleanness.txt",
+                     sep = "\t",
+                     header = TRUE)
+
+start_codons = read.csv("utr5_start_positions.csv",
+                        sep =",",
+                        header = TRUE)
+
+gene_anno_starts = inner_join(x = gene_anno,
+                              y = start_codons,
+                              by = "TranscriptID")
+
+
+```
+
+#extract kozak sequences
+
+```{r}
+tx_sequences = gene_anno_starts %>%
+  dplyr::select(GeneID,
+                TranscriptID,
+                seq)
+
+# colnames(MT_dwnsm_filtered_for_candidates)
+
+MT_dwnsm_filtered_for_candidates_seq = left_join(x = MT_dwnsm_filtered_for_candidates,
+                                        y = tx_sequences,
+                                        by = c("GeneID", "TranscriptID"))
+
+MT_dwnsm_filtered_for_candidates_seq$last_nt_start = as.numeric(MT_dwnsm_filtered_for_candidates_seq$rel_pos) + 2
+
+#can do 10 upstream
+MT_dwnsm_filtered_for_candidates_seq = MT_dwnsm_filtered_for_candidates_seq %>% 
+  mutate(less_than_11 = if_else(rel_pos < 11, TRUE, FALSE))
+num_less_than_10 = sum(MT_dwnsm_filtered_for_candidates_seq$less_than_10)
+
+MT_dwnsm_filtered_for_candidates_seq = MT_dwnsm_filtered_for_candidates_seq %>% 
+  mutate(out_of_UTR = if_else(rel_pos+10 > X5.UTRLength, TRUE, FALSE))
+out_of_bounds = sum(MT_dwnsm_filtered_for_candidates_seq$out_of_UTR)
+
+
+MT_dwnsm_filtered_for_candidates_seq$kozak_seq = substr(MT_dwnsm_filtered_for_candidates_seq$seq, 
+                                                        start = MT_dwnsm_filtered_for_candidates_seq$rel_pos - 10, 
+                                                        stop = MT_dwnsm_filtered_for_candidates_seq$rel_pos + 12)
+
+```
+
+#get kozak score
+this is adapted from https://zenodo.org/records/5110255
+
+10 bases | AUG | 10 bases = 23 bases
+algorithm reads for 23 bases
+
+
+```{r}
+
+test_seq = MT_dwnsm_filtered_for_candidates_seq$kozak_seq[1]
+#weights scores from tis pred
+weights = rbind(
+       c(0.04210526, 0.        , 0.03157895, 0.05263158, 0.        ),
+       c(0.04210526, 0.05263158, 0.10526316, 0.0625    , 0.        ),
+       c(0.03157895, 0.04210526, 0.05263158, 0.07368421, 0.        ),
+       c(0.03157895, 0.01052632, 0.04210526, 0.05263158, 0.        ),
+       c(0.08421053, 0.07368421, 0.18947368, 0.10526316, 0.        ),
+       c(0.04210526, 0.05263158, 0.05263158, 0.08421053, 0.        ),
+       c(0.12631579, 0.0625    , 0.12631579, 0.21052632, 0.        ),
+       c(0.83157895, 0.12631579, 0.65263158, 0.16842105, 0.        ),
+       c(0.15789474, 0.06315789, 0.11578947, 0.2       , 0.        ),
+       c(0.21052632, 0.09473684, 0.31578947, 0.51578947, 0.        ),
+       c(0.        , 0.        , 0.        , 0.        , 0.        ),
+       c(0.        , 0.        , 0.        , 0.        , 0.        ),
+       c(0.        , 0.        , 0.        , 0.        , 0.        ),
+       c(0.24210526, 0.16666667, 0.53684211, 0.13684211, 0.        ),
+       c(0.15789474, 0.09473684, 0.09473684, 0.24210526, 0.        ),
+       c(0.05263158, 0.08421053, 0.14736842, 0.09473684, 0.        ),
+       c(0.07216495, 0.05263158, 0.10526316, 0.06315789, 0.        ),
+       c(0.        , 0.        , 0.        , 0.05263158, 0.        ),
+       c(0.05263158, 0.05263158, 0.10526316, 0.09473684, 0.        ),
+       c(0.04210526, 0.03157895, 0.05263158, 0.04210526, 0.        ),
+       c(0.        , 0.        , 0.        , 0.        , 0.        ),
+       c(0.04210526, 0.04210526, 0.08421053, 0.07368421, 0.        ),
+       c(0.0625    , 0.04210526, 0.09473684, 0.05263158, 0.        )
+)
+colnames(weights) <- c("A", "T", "G", "C", "N")
+
+dim(weights) #need 23 rows by 5 cols
+max(weights) #max is 0.83157895
+sum(apply(weights, 1, max))
+
+
+#idea kozak
+max_score = sum(apply(weights, 1, max))
+
+# sequence = test_seq #test line
+
+get_kozak_score = function(sequence){
+  if(nchar(sequence) != 23){
+    cat("incorrect sequence length", nchar(sequence))
+  }
+  
+  sequence = toupper(sequence)
+  sequence = gsub("U", "T", sequence)
+  
+  seq_index = rep(0, times = nchar(sequence))
+  bases = strsplit(sequence, "")[[1]]
+  
+  for (i in 1:length(bases)){
+    if (bases[i] == 'A'){
+      seq_index[i] = 1
+    }
+    else if (bases[i] == 'T'){
+          seq_index[i] = 2
+    }
+    else if (bases [i] == 'G'){
+      seq_index[i] = 3
+    }
+    else if (bases[i] == 'C'){
+      seq_index[i] = 4
+    }
+    else{
+       seq_index[i] = 5
+    }
+  }
+  
+  score = 0
+
+  for(i in 1:length(seq_index)){
+    score = score + weights[i, seq_index[i]]
+  }
+  final_score = score/max_score
+  return(final_score)
+}
+
+test_score = get_kozak_score(test_seq)
+
+
+#call on my sequences
+for (i in 1:nrow(MT_dwnsm_filtered_for_candidates_seq)){
+  MT_dwnsm_filtered_for_candidates_seq$kozak_score[i] = get_kozak_score(MT_dwnsm_filtered_for_candidates_seq$kozak_seq[i])
+}
+
+```
+
+#make categories for rf
+
+get 5nt sequence
+get start type
+
+feature mat: wt initiation, -5, -4, -3, -2, -1, +1, +2, +3, +4, +5, start type
+
+```{r}
+
+
+# MT_dwnsm_filtered_for_candidates_seq$corr
+#start from after teh start codon
+MT_dwnsm_filtered_for_candidates_seq$last_nt_start = as.numeric(MT_dwnsm_filtered_for_candidates_seq$rel_pos) + 2
+
+for(i in 1:5){
+  MT_dwnsm_filtered_for_candidates_seq[[paste0("dn_", i)]] = substr(x = MT_dwnsm_filtered_for_candidates_seq$seq,
+                                                                    start = (MT_dwnsm_filtered_for_candidates_seq$last_nt_start)+i,
+                                                                    stop = (MT_dwnsm_filtered_for_candidates_seq$last_nt_start)+i)
+}
+
+for(i in 1:5){
+  MT_dwnsm_filtered_for_candidates_seq[[paste0("up_", i)]] = substr(x = MT_dwnsm_filtered_for_candidates_seq$seq,
+                                                                    start = (MT_dwnsm_filtered_for_candidates_seq$rel_pos)-i,
+                                                                    stop = (MT_dwnsm_filtered_for_candidates_seq$rel_pos)-i)
+}
+
+
+
+MT_dwnsm_filtered_for_candidates_seq$start_type = substr(MT_dwnsm_filtered_for_candidates_seq$start_ID,
+                                                         start = 0,
+                                                         stop = 3)
+
+
+MT_dwnsm_filtered_for_candidates_seq$start_type = toupper(gsub("t", "u", MT_dwnsm_filtered_for_candidates_seq$start_type))
+
+MT_dwnsm_filtered_for_candidates_seq$start_type[MT_dwnsm_filtered_for_candidates_seq$start_type == "DIS"] = "CDS_AUG"
+
+```
+
+#correcting for rna with linear regression
+
+
+```{r}
+#rpf change with corr with RNA
+
+rpf_fc_vs_rna_fc = ggplot(MT_dwnsm_filtered_for_candidates_seq,
+       aes(x = RNA_log2fc, y = init_log2fc_manual_avg )) +
+  geom_point() +
+  geom_smooth(method = "lm", color = "red", se = FALSE, linewidth = 2) +
+  labs(title = "Log2 Fold Change (corrected) vs Log2 RNA Fold Change in MT",
+       x = "Log2 RNA Fold Change (TPM)",
+       y = "Log2 Fold Change") +
+  theme_bw() +
+  theme(
+    plot.title = element_text(size = 50, face = "bold"),
+    axis.text.y = element_text(size = 45) ,                       
+    axis.text.x = element_text(size = 45, angle = 45, hjust = 1), 
+    axis.title = element_text(size = 45),       
+    legend.title = element_text(size = 45),
+    legend.text = element_text(size = 35,)
+  )
+
+cor(MT_dwnsm_filtered_for_candidates_seq$init_log2fc_manual_avg, MT_dwnsm_filtered_for_candidates_seq$RNA_log2fc, use = "complete.obs")
+
+jpeg("./figures for CM/lm_corrected/MT_rpf_fc_vs_rna_fc.jpeg", width = 2000, height = 1600)
+rpf_fc_vs_rna_fc
+dev.off()
+
+
+#fc
+lm_fc = lm(corrected_init_log2fc_manual_avg ~ RNA_log2fc, 
+             data = MT_dwnsm_filtered_for_candidates_seq)
+
+summary(lm_fc)$r.squared
+
+
+
+library(ggplot2)
+
+plot(y = MT_dwnsm_filtered_for_candidates_seq$init_log2fc_manual_avg, x = MT_dwnsm_filtered_for_candidates$RNA_log2fc,
+     xlab = "Log2 RNA Fold Change (TPM)", ylab = "Log2 Fold Change (RPF)",
+     pch = 20, col = rgb(0,0,0,0.2),
+     main = "Log2 Fold Change vs Log2 RNA Fold Change")
+abline(lm(init_log2fc_manual_avg ~ RNA_log2fc, data = MT_dwnsm_filtered_for_candidates_seq),
+       col = "red")
+
+old_fc_vs_rna_fc = ggplot(MT_dwnsm_filtered_for_candidates_seq,
+       aes(x = RNA_log2fc, y = corrected_init_log2fc_manual_avg)) +
+  geom_point() +
+  geom_smooth(method = "lm", color = "red", se = FALSE, linewidth = 2) +
+  labs(title = "Log2 Fold Change (corrected) vs Log2 RNA Fold Change in MT",
+       x = "Log2 RNA Fold Change (TPM)",
+       y = "Log2 Fold Change") +
+  theme_bw() +
+  theme(
+    plot.title = element_text(size = 50, face = "bold"),
+    axis.text.y = element_text(size = 45) ,                       
+    axis.text.x = element_text(size = 45, angle = 45, hjust = 1), 
+    axis.title = element_text(size = 45),       
+    legend.title = element_text(size = 45),
+    legend.text = element_text(size = 35,)
+  )
+
+jpeg("./figures for CM/lm_corrected/MT_old_fc_vs_rna_fc.jpeg", width = 2000, height = 1600)
+old_fc_vs_rna_fc
+dev.off()
+
+cor(MT_dwnsm_filtered_for_candidates_seq$corrected_init_log2fc_manual_avg,
+    MT_dwnsm_filtered_for_candidates_seq$RNA_log2fc,
+    use = "complete.obs") 
+
+summary(lm_fc)$coefficients
+
+#residual for log2fc
+#residual = Y - Yhat, in this case Yhat is predicted off of RNA
+#residual is the ribosome change not explained by RNA change
+
+MT_dwnsm_filtered_for_candidates_seq$corrected_init_log2fc_v2 = residuals(lm_fc)
+
+new_fc_vs_rna_fc = ggplot(MT_dwnsm_filtered_for_candidates_seq,
+       aes(x = RNA_log2fc, y = corrected_init_log2fc_v2)) +
+  geom_point() +
+  geom_smooth(method = "lm", color = "red", se = FALSE, linewidth = 2) +
+  labs(title = "Log2 Fold Change (corrected) vs Log2 RNA Fold Change in MT",
+       x = "Log2 RNA Fold Change (TPM)",
+       y = "Log2 Fold Change") +
+  theme_bw() +
+  theme(
+    plot.title = element_text(size = 50, face = "bold"),
+    axis.text.y = element_text(size = 45) ,                       
+    axis.text.x = element_text(size = 45, angle = 45, hjust = 1), 
+    axis.title = element_text(size = 45),       
+    legend.title = element_text(size = 45),
+    legend.text = element_text(size = 35,)
+  )
+
+jpeg("./figures for CM/lm_corrected/MT_new_fc_vs_rna_fc.jpeg", width = 2000, height = 1600)
+new_fc_vs_rna_fc
+dev.off()
+
+
+cor(MT_dwnsm_filtered_for_candidates_seq$corrected_init_log2fc_v2,
+    MT_dwnsm_filtered_for_candidates_seq$RNA_log2fc,
+    use = "complete.obs")  
+
+#wt
+#run a linear regression between the occupancy and the RNA
+lm_wt = lm(log2_WT_initiation ~ log2_WT_mean_tpm, 
+             data = MT_dwnsm_filtered_for_candidates_seq)
+
+summary(lm_wt)$coefficients
+plot(y = MT_dwnsm_filtered_for_candidates_seq$log2_WT_initiation, x = MT_dwnsm_filtered_for_candidates$log2_WT_mean_tpm,
+     xlab = "Log2 RNA Fold Change (TPM)", ylab = "log2_WT_initiation",
+     pch = 20, col = rgb(0,0,0,0.2),
+     main = "Log2 Fold Change vs Log2 RNA Fold Change")
+abline(lm(log2_WT_initiation ~ log2_WT_mean_tpm, data = MT_dwnsm_filtered_for_candidates_seq),
+       col = "red")
+
+
+MT_dwnsm_filtered_for_candidates_seq$log2_WT_initiation_corrected_v2 = residuals(lm_wt)
+
+cor(MT_dwnsm_filtered_for_candidates_seq$log2_WT_initiation_corrected_v2,
+    MT_dwnsm_filtered_for_candidates_seq$log2_WT_mean_tpm,
+    use = "complete.obs")  # ~0
+
+
+#MT
+lm_mt = lm(log2_mut_initiation ~ log2_MT_mean_tpm, 
+             data = MT_dwnsm_filtered_for_candidates_seq)
+
+summary(lm_mt)$coefficients
+plot(y = MT_dwnsm_filtered_for_candidates_seq$log2_mut_initiation, x = MT_dwnsm_filtered_for_candidates$log2_MT_mean_tpm,
+     xlab = "log2 RNAFC", ylab = "log2_mut_initiation",
+     pch = 20, col = rgb(0,0,0,0.2))
+abline(lm(log2_mut_initiation ~ log2_MT_mean_tpm, data = MT_dwnsm_filtered_for_candidates_seq),
+       col = "red")
+
+MT_dwnsm_filtered_for_candidates_seq$log2_MT_initiation_corrected_v2 = residuals(lm_mt)
+
+cor(MT_dwnsm_filtered_for_candidates_seq$log2_MT_initiation_corrected_v2,
+    MT_dwnsm_filtered_for_candidates_seq$log2_MT_mean_tpm,
+    use = "complete.obs")
+
+write.csv(MT_dwnsm_filtered_for_candidates_seq,
+          "./MT_dwnsm_filtered_for_candidates_seq_lm_RNA_corr_RESULT2.csv",
+          row.names = FALSE)
+
+```
+
+
+#KD
+#load in files and libraries
+
+```{r}
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+library(stringr)
+# library(cluster)
+library(caret)
+library(ranger)
+
+KD_dwnsm_filtered_for_candidates = read.csv("KD_dwnsm_filtered_for_candidates_RESULT2.csv")
+
+gene_anno = read.csv("StSt_and_U9_and_Control_info_with_different_levels_of_cleanness.txt",
+                     sep = "\t",
+                     header = TRUE)
+
+start_codons = read.csv("utr5_start_positions.csv",
+                        sep =",",
+                        header = TRUE)
+
+gene_anno_starts = inner_join(x = gene_anno,
+                              y = start_codons,
+                              by = "TranscriptID")
+
+
+```
+
+#extract kozak sequences
+
+```{r}
+tx_sequences = gene_anno_starts %>%
+  dplyr::select(GeneID,
+                TranscriptID,
+                seq)
+
+colnames(KD_dwnsm_filtered_for_candidates)
+
+KD_dwnsm_filtered_for_candidates_seq = left_join(x = KD_dwnsm_filtered_for_candidates,
+                                        y = tx_sequences,
+                                        by = c("GeneID", "TranscriptID"))
+
+KD_dwnsm_filtered_for_candidates_seq$last_nt_start = as.numeric(KD_dwnsm_filtered_for_candidates_seq$rel_pos) + 2
+
+#can do 10 upstream
+KD_dwnsm_filtered_for_candidates_seq = KD_dwnsm_filtered_for_candidates_seq %>% 
+  mutate(less_than_11 = if_else(rel_pos < 11, TRUE, FALSE))
+num_less_than_10 = sum(KD_dwnsm_filtered_for_candidates_seq$less_than_10)
+
+#downstream
+KD_dwnsm_filtered_for_candidates_seq = KD_dwnsm_filtered_for_candidates_seq %>% 
+  mutate(out_of_UTR = if_else(rel_pos+10 > X5.UTRLength, TRUE, FALSE))
+out_of_bounds = sum(KD_dwnsm_filtered_for_candidates_seq$out_of_UTR) #this is fine
+
+
+KD_dwnsm_filtered_for_candidates_seq$kozak_seq = substr(KD_dwnsm_filtered_for_candidates_seq$seq, 
+                                                        start = KD_dwnsm_filtered_for_candidates_seq$rel_pos - 10, 
+                                                        stop = KD_dwnsm_filtered_for_candidates_seq$rel_pos + 12)
+
+```
+
+
+
+
+
+#get kozak score
+this is adapted from https://zenodo.org/records/5110255
+
+10 bases | AUG | 10 bases = 23 bases
+algorithm reads for 23 bases
+
+
+```{r}
+
+test_seq = KD_dwnsm_filtered_for_candidates_seq$kozak_seq[1]
+#weights scores from tis pred
+weights = rbind(
+       c(0.04210526, 0.        , 0.03157895, 0.05263158, 0.        ),
+       c(0.04210526, 0.05263158, 0.10526316, 0.0625    , 0.        ),
+       c(0.03157895, 0.04210526, 0.05263158, 0.07368421, 0.        ),
+       c(0.03157895, 0.01052632, 0.04210526, 0.05263158, 0.        ),
+       c(0.08421053, 0.07368421, 0.18947368, 0.10526316, 0.        ),
+       c(0.04210526, 0.05263158, 0.05263158, 0.08421053, 0.        ),
+       c(0.12631579, 0.0625    , 0.12631579, 0.21052632, 0.        ),
+       c(0.83157895, 0.12631579, 0.65263158, 0.16842105, 0.        ),
+       c(0.15789474, 0.06315789, 0.11578947, 0.2       , 0.        ),
+       c(0.21052632, 0.09473684, 0.31578947, 0.51578947, 0.        ),
+       c(0.        , 0.        , 0.        , 0.        , 0.        ),
+       c(0.        , 0.        , 0.        , 0.        , 0.        ),
+       c(0.        , 0.        , 0.        , 0.        , 0.        ),
+       c(0.24210526, 0.16666667, 0.53684211, 0.13684211, 0.        ),
+       c(0.15789474, 0.09473684, 0.09473684, 0.24210526, 0.        ),
+       c(0.05263158, 0.08421053, 0.14736842, 0.09473684, 0.        ),
+       c(0.07216495, 0.05263158, 0.10526316, 0.06315789, 0.        ),
+       c(0.        , 0.        , 0.        , 0.05263158, 0.        ),
+       c(0.05263158, 0.05263158, 0.10526316, 0.09473684, 0.        ),
+       c(0.04210526, 0.03157895, 0.05263158, 0.04210526, 0.        ),
+       c(0.        , 0.        , 0.        , 0.        , 0.        ),
+       c(0.04210526, 0.04210526, 0.08421053, 0.07368421, 0.        ),
+       c(0.0625    , 0.04210526, 0.09473684, 0.05263158, 0.        )
+)
+colnames(weights) <- c("A", "T", "G", "C", "N")
+
+dim(weights) #need 23 rows by 5 cols
+max(weights) #max is 0.83157895
+sum(apply(weights, 1, max))
+
+
+#idea kozak
+max_score = sum(apply(weights, 1, max))
+
+# sequence = test_seq #test line
+
+get_kozak_score = function(sequence){
+  if(nchar(sequence) != 23){
+    cat("incorrect sequence length", nchar(sequence))
+  }
+  
+  sequence = toupper(sequence)
+  sequence = gsub("U", "T", sequence)
+  
+  seq_index = rep(0, times = nchar(sequence))
+  bases = strsplit(sequence, "")[[1]]
+  
+  for (i in 1:length(bases)){
+    if (bases[i] == 'A'){
+      seq_index[i] = 1
+    }
+    else if (bases[i] == 'T'){
+          seq_index[i] = 2
+    }
+    else if (bases [i] == 'G'){
+      seq_index[i] = 3
+    }
+    else if (bases[i] == 'C'){
+      seq_index[i] = 4
+    }
+    else{
+       seq_index[i] = 5
+    }
+  }
+  
+  score = 0
+
+  for(i in 1:length(seq_index)){
+    score = score + weights[i, seq_index[i]]
+  }
+  final_score = score/max_score
+  return(final_score)
+}
+
+test_score = get_kozak_score(test_seq)
+
+
+#call on my sequences
+for (i in 1:nrow(KD_dwnsm_filtered_for_candidates_seq)){
+  KD_dwnsm_filtered_for_candidates_seq$kozak_score[i] = get_kozak_score(KD_dwnsm_filtered_for_candidates_seq$kozak_seq[i])
+}
+
+```
+
+
+
+#make categories for rf
+
+get 5nt sequence
+get start type
+
+feature mat: wt initiation, -5, -4, -3, -2, -1, +1, +2, +3, +4, +5, start type
+
+```{r}
+
+KD_dwnsm_filtered_for_candidates_seq$corr
+#start from after teh start codon
+KD_dwnsm_filtered_for_candidates_seq$last_nt_start = as.numeric(KD_dwnsm_filtered_for_candidates_seq$rel_pos) + 2
+
+for(i in 1:5){
+  KD_dwnsm_filtered_for_candidates_seq[[paste0("dn_", i)]] = substr(x = KD_dwnsm_filtered_for_candidates_seq$seq,
+                                                                    start = (KD_dwnsm_filtered_for_candidates_seq$last_nt_start)+i,
+                                                                    stop = (KD_dwnsm_filtered_for_candidates_seq$last_nt_start)+i)
+}
+
+for(i in 1:5){
+  KD_dwnsm_filtered_for_candidates_seq[[paste0("up_", i)]] = substr(x = KD_dwnsm_filtered_for_candidates_seq$seq,
+                                                                    start = (KD_dwnsm_filtered_for_candidates_seq$rel_pos)-i,
+                                                                    stop = (KD_dwnsm_filtered_for_candidates_seq$rel_pos)-i)
+}
+
+KD_dwnsm_filtered_for_candidates_seq$start_type = substr(KD_dwnsm_filtered_for_candidates_seq$start_ID,
+                                                         start = 0,
+                                                         stop = 3)
+
+
+KD_dwnsm_filtered_for_candidates_seq$start_type = toupper(gsub("t", "u", KD_dwnsm_filtered_for_candidates_seq$start_type))
+
+KD_dwnsm_filtered_for_candidates_seq$start_type[KD_dwnsm_filtered_for_candidates_seq$start_type == "DIS"] = "CDS_AUG"
+
+```
+
+#correcting for rna with linear regression
+
+
+```{r}
+#rpf change with corr with RNA
+rpf_fc_vs_rna_fc = ggplot(KD_dwnsm_filtered_for_candidates_seq,
+       aes(x = RNA_log2fc, y = init_log2fc_manual_avg )) +
+  geom_point() +
+  geom_smooth(method = "lm", color = "red", se = FALSE, linewidth = 2) +
+  labs(title = "Log2 Fold Change (corrected) vs Log2 RNA Fold Change in KD",
+       x = "Log2 RNA Fold Change (TPM)",
+       y = "Log2 Fold Change") +
+  theme_bw() +
+  theme(
+    plot.title = element_text(size = 50, face = "bold"),
+    axis.text.y = element_text(size = 45) ,                       
+    axis.text.x = element_text(size = 45, angle = 45, hjust = 1), 
+    axis.title = element_text(size = 45),       
+    legend.title = element_text(size = 45),
+    legend.text = element_text(size = 35,)
+  )
+
+cor(KD_dwnsm_filtered_for_candidates_seq$init_log2fc_manual_avg, KD_dwnsm_filtered_for_candidates_seq$RNA_log2fc, use = "complete.obs")
+
+jpeg("./figures for CM/lm_corrected/KD_rpf_fc_vs_rna_fc.jpeg", width = 2000, height = 1600)
+rpf_fc_vs_rna_fc
+dev.off()
+
+#odl fc
+lm_fc = lm(init_log2fc_manual_avg ~ RNA_log2fc, 
+             data = KD_dwnsm_filtered_for_candidates_seq)
+
+# plot(y = KD_dwnsm_filtered_for_candidates_seq$init_log2fc_manual_avg, x = KD_dwnsm_filtered_for_candidates$RNA_log2fc,
+#      xlab = "log2 RNAFC", ylab = "log2fc_manual_avg",
+#      pch = 20, col = rgb(0,0,0,0.2))
+# abline(lm(init_log2fc_manual_avg ~ RNA_log2fc, data = KD_dwnsm_filtered_for_candidates_seq),
+#        col = "red")
+
+
+old_fc_vs_rna_fc = ggplot(KD_dwnsm_filtered_for_candidates_seq,
+       aes(x = RNA_log2fc, y = corrected_init_log2fc_manual_avg)) +
+  geom_point() +
+  geom_smooth(method = "lm", color = "red", se = FALSE, linewidth = 2) +
+  labs(title = "Log2 Fold Change (corrected) vs Log2 RNA Fold Change in KD",
+       x = "Log2 RNA Fold Change (TPM)",
+       y = "Log2 Fold Change") +
+  theme_bw() +
+  theme(
+    plot.title = element_text(size = 50, face = "bold"),
+    axis.text.y = element_text(size = 45) ,                       
+    axis.text.x = element_text(size = 45, angle = 45, hjust = 1), 
+    axis.title = element_text(size = 45),       
+    legend.title = element_text(size = 45),
+    legend.text = element_text(size = 35,)
+  )
+
+jpeg("./figures for CM/lm_corrected/KD_old_fc_vs_rna_fc.jpeg", width = 2000, height = 1600)
+old_fc_vs_rna_fc
+dev.off()
+
+cor(KD_dwnsm_filtered_for_candidates_seq$corrected_init_log2fc_manual_avg,
+    KD_dwnsm_filtered_for_candidates_seq$RNA_log2fc,
+    use = "complete.obs") 
+
+summary(lm_fc)$coefficients
+
+
+
+#new fc
+
+#residual for log2fc
+#residual = Y - Yhat, in this case Yhat is predicted off of RNA
+#residual is the ribosome change not explained by RNA change
+
+KD_dwnsm_filtered_for_candidates_seq$corrected_init_log2fc_v2 = residuals(lm_fc)
+
+new_fc_vs_rna_fc = ggplot(KD_dwnsm_filtered_for_candidates_seq,
+       aes(x = RNA_log2fc, y = corrected_init_log2fc_v2)) +
+  geom_point() +
+  geom_smooth(method = "lm", color = "red", se = FALSE, linewidth = 2) +
+  labs(title = "Log2 Fold Change (corrected) vs Log2 RNA Fold Change in KD",
+       x = "Log2 RNA Fold Change (TPM)",
+       y = "Log2 Fold Change") +
+  theme_bw() +
+  theme(
+    plot.title = element_text(size = 50, face = "bold"),
+    axis.text.y = element_text(size = 45) ,                       
+    axis.text.x = element_text(size = 45, angle = 45, hjust = 1), 
+    axis.title = element_text(size = 45),       
+    legend.title = element_text(size = 45),
+    legend.text = element_text(size = 35,)
+  )
+
+jpeg("./figures for CM/lm_corrected/KD_new_fc_vs_rna_fc.jpeg", width = 2000, height = 1600)
+new_fc_vs_rna_fc
+dev.off()
+
+
+cor(KD_dwnsm_filtered_for_candidates_seq$corrected_init_log2fc_v2,
+    KD_dwnsm_filtered_for_candidates_seq$RNA_log2fc,
+    use = "complete.obs")  
+
+
+
+
+#wt
+lm_wt = lm(log2_WT_initiation ~ log2_WT_mean_tpm, 
+             data = KD_dwnsm_filtered_for_candidates_seq)
+
+summary(lm_wt)$coefficients
+plot(y = KD_dwnsm_filtered_for_candidates_seq$log2_WT_initiation, x = KD_dwnsm_filtered_for_candidates$log2_WT_mean_tpm,
+     xlab = "log2 RNAFC", ylab = "log2_WT_initiation",
+     pch = 20, col = rgb(0,0,0,0.2))
+abline(lm(log2_WT_initiation ~ log2_WT_mean_tpm, data = KD_dwnsm_filtered_for_candidates_seq),
+       col = "red")
+
+
+KD_dwnsm_filtered_for_candidates_seq$log2_WT_initiation_corrected_v2 = residuals(lm_wt)
+
+cor(KD_dwnsm_filtered_for_candidates_seq$log2_WT_initiation_corrected_v2,
+    KD_dwnsm_filtered_for_candidates_seq$log2_WT_mean_tpm,
+    use = "complete.obs") 
+
+
+#KD
+lm_mt = lm(log2_KD_initiation ~ log2_KD_mean_tpm, 
+             data = KD_dwnsm_filtered_for_candidates_seq)
+
+summary(lm_mt)$coefficients
+plot(y = KD_dwnsm_filtered_for_candidates_seq$log2_KD_initiation, x = KD_dwnsm_filtered_for_candidates$log2_KD_mean_tpm,
+     xlab = "log2 RNA", ylab = "log2_KD_initiation",
+     pch = 20, col = rgb(0,0,0,0.2))
+abline(lm(log2_KD_initiation ~ log2_KD_mean_tpm, data = KD_dwnsm_filtered_for_candidates_seq),
+       col = "red")
+
+KD_dwnsm_filtered_for_candidates_seq$log2_KD_initiation_corrected_v2 = residuals(lm_mt)
+
+cor(KD_dwnsm_filtered_for_candidates_seq$log2_KD_initiation_corrected_v2,
+    KD_dwnsm_filtered_for_candidates_seq$log2_KD_mean_tpm,
+    use = "complete.obs")
+
+write.csv(KD_dwnsm_filtered_for_candidates_seq,
+          "./KD_dwnsm_filtered_for_candidates_seq_lm_RNA_corr_RESULT2.csv",
+          row.names = FALSE)
+```
+
+
+
+# FC DENOM
+#KD
+
+1.  take the WT replicates from KD dwnsm filtered and get avg1 =  (WT1, WT2, WT3)/3 and avg 2 =  (WT4, WT5, WT6)/3. these are averages not logs
+2. get log avg 1 and log avg2
+3. TI_avg1 = resid(lm(log(avg1) ~ tpm WT)), repeat for avg2 with same tpm WT
+4. FC = log2_KD_initiation (not yet rna corrected) − log(avg1) 
+5. RNA correct the FC wtih resid(lm(FC ~ tpm FC))
+6. plot rna corrected FC vs TI_avg2 (note i dont actually use TI avg 1)
+
+manual averages treat the NAs as 0s, and it includes them. so if there were all NAs for 3 replicates, there were all 0s
+
+To make the weka table, will need to adapt the pool starts etc section for this new rna corrected table
+
+```{r}
+library(dplyr)
+KD_dwnsm_filtered_for_candidates_seq = read.csv("./KD_dwnsm_filtered_for_candidates_seq_lm_RNA_corr_RESULT2.csv")
+
+KD_df = KD_dwnsm_filtered_for_candidates_seq %>% 
+  dplyr::select(FP_c5_R1,
+                FP_c6_R1,
+                FP_c7_R1,
+                KP3_FP_c_4_R1,
+                FP_nt_1_R1,
+                FP_nt_55_R1,
+                FP_nt_56_R1,
+                FP_nt_57_R1,
+                KP2_FP_nt_2_R1,
+                KP3_FP_nt_4_R1) 
+
+KD_df[is.na(KD_df)] = 0 #replace NA with 0
+
+#replace the NA with 0
+#to get KD initiation i did na.rm in teh sum, then divided by 4, so this essentially treats the NA as a 0
+#here, because of the data structure, im going to replace them with 0, is the same thing
+
+
+
+#for correlation matrix
+WT_only_df = KD_dwnsm_filtered_for_candidates_seq %>%
+  dplyr::select(FP_nt_1_R1,
+         FP_nt_55_R1,
+         FP_nt_56_R1,
+         FP_nt_57_R1,
+         KP2_FP_nt_2_R1,
+         KP3_FP_nt_4_R1)
+
+WT_only_df[is.na(WT_only_df)] = 0 #replace NA with 0
+
+cor_matrix = cor(WT_only_df, method = "spearman")
+
+reps = rownames(cor_matrix)       
+combos = combn(reps, 3)
+seen = character()
+out = data.frame()
+
+
+#get mean of different combinations of correltaion matrix
+#get the groupings that give the smallest difference between groups
+for (i in seq_len(ncol(combos))) {
+  A = combos[, i]
+  B = setdiff(reps, A)
+  key = paste(sort(c(paste(sort(A), collapse="|"),
+                      paste(sort(B), collapse="|"))), collapse="/")
+  if (key %in% seen) next
+  seen = c(seen, key)
+  mA = mean(cor_matrix[A, A][upper.tri(cor_matrix[A, A])])
+  mB = mean(cor_matrix[B, B][upper.tri(cor_matrix[B, B])])
+  out = rbind(out, data.frame(
+    groupA = paste(A, collapse=", "),
+    groupB = paste(B, collapse=", "),
+    meanA = round(mA, 4), meanB = round(mB, 4),
+    diff  = round(abs(mA - mB), 4)))
+}
+#top row is the desrired grouping with smallest correlation differences between groups to balance out the replicates
+# out[order(out$diff), ]
+group = out %>% 
+  arrange(diff) %>% 
+  head(1)
+
+print("These are the groupings to use to distribute the replicates:")
+print(group)# FP_nt_1_R1, FP_nt_56_R1, KP3_FP_nt_4_R1	| FP_nt_55_R1, FP_nt_57_R1, KP2_FP_nt_2_R1
+
+
+#filter for at least 2 reps in KD, WT avg1 group and WT avg 2 group
+KD_cols = c("FP_c5_R1", "FP_c6_R1", "FP_c7_R1", "KP3_FP_c_4_R1")
+WT_avg1_cols = c("FP_nt_1_R1", "FP_nt_56_R1", "KP3_FP_nt_4_R1")
+WT_avg2_cols = c("FP_nt_55_R1", "FP_nt_57_R1", "KP2_FP_nt_2_R1")
+
+wt_avg1_count = rowSums(KD_df[, WT_avg1_cols] > 0)   
+wt_avg2_count = rowSums(KD_df[, WT_avg2_cols] > 0)   
+kd_count = rowSums(KD_df[, KD_cols] > 0)
+
+keep = wt_avg1_count >= 2 & wt_avg2_count >= 2 & kd_count >= 2
+
+KD_df = cbind(KD_df,
+              KD_dwnsm_filtered_for_candidates_seq$GeneID,
+              KD_dwnsm_filtered_for_candidates_seq$TranscriptID,
+              KD_dwnsm_filtered_for_candidates_seq$start_ID)
+
+colnames(KD_df)[11:13] = c("GeneID", "TranscriptID", "start_ID")
+
+#changed filters
+KD_df_filtered = KD_df[keep,]
+
+#changed filters (comment this out to revert)
+# KD_df_filtered = KD_df
+
+KD_df_filtered$WT_avg1 = (as.numeric(KD_df_filtered$FP_nt_1_R1) + as.numeric(KD_df_filtered$KP3_FP_nt_4_R1) + as.numeric(KD_df_filtered$FP_nt_56_R1))/3
+
+
+KD_df_filtered$WT_avg2 = (as.numeric(KD_df_filtered$FP_nt_55_R1) + as.numeric(KD_df_filtered$FP_nt_57_R1) + as.numeric(KD_df_filtered$KP2_FP_nt_2_R1))/3
+
+KD_df_filtered$log2_WT_avg1 = log2(KD_df_filtered$WT_avg1)
+KD_df_filtered$log2_WT_avg2 = log2(KD_df_filtered$WT_avg2)
+
+KD_dwnsm_filtered_for_candidates_seq_WT_avgs = left_join(KD_df_filtered,
+                        KD_dwnsm_filtered_for_candidates_seq,
+                        by = c("GeneID", "TranscriptID", "start_ID"))
+
+lm_wt1 = lm(log2_WT_avg1 ~ log2_WT_mean_tpm, 
+             data = KD_dwnsm_filtered_for_candidates_seq_WT_avgs)
+
+KD_dwnsm_filtered_for_candidates_seq_WT_avgs$log2_rna_corr_WT_avg1 = residuals(lm_wt1)
+
+
+lm_wt2 = lm(log2_WT_avg2 ~ log2_WT_mean_tpm, #lm will drop rows quietly if NAs are present
+             data = KD_dwnsm_filtered_for_candidates_seq_WT_avgs)
+
+KD_dwnsm_filtered_for_candidates_seq_WT_avgs$log2_rna_corr_WT_avg2 = residuals(lm_wt2)
+
+
+#get new FC = log2_KD_initiation (not yet rna corrected) − log(avg1) 
+KD_dwnsm_filtered_for_candidates_seq_WT_avgs$log2_FC_KD_WTavg1 = KD_dwnsm_filtered_for_candidates_seq_WT_avgs$log2_KD_initiation - KD_dwnsm_filtered_for_candidates_seq_WT_avgs$log2_WT_avg1
+
+
+#rna correct the FC
+lm_fc_avg1 = lm(log2_FC_KD_WTavg1 ~ RNA_log2fc, 
+             data = KD_dwnsm_filtered_for_candidates_seq_WT_avgs)
+
+KD_dwnsm_filtered_for_candidates_seq_WT_avgs$log2_FC_KD_WTavg1_rnaCorr = residuals(lm_fc_avg1)
+
+
+#plot rna corrected FC vs TI_avg2 (note i dont actually use TI avg 1)
+
+library(ggplot2)
+i_VS_i_KD_i_WT_avg = ggplot(data = KD_dwnsm_filtered_for_candidates_seq_WT_avgs, 
+                        mapping = aes(x = log2_rna_corr_WT_avg2,
+                                      y = log2_FC_KD_WTavg1_rnaCorr)) +
+  geom_hline(yintercept = 0, linewidth = 0.25, color = "grey70") +    
+  geom_vline(xintercept = 0, linewidth = 0.25, color = "grey70") +
+  geom_point(shape = 21, fill = "white", color = "black", stroke = 0.2, size = 1)+
+  labs(title = str_wrap("Fold Change in Translation Initiation Correlated with \nWild-Type Translation Initiation in Knockdown", width = 40),
+       x = "Wild-Type Translation Initiation (log base 2)",
+       y = "Fold Change in Translation Initiation (log base 2)")+
+  theme_bw(base_size = 7, base_family = "Helvetica") +
+  theme(
+    panel.grid = element_blank(), 
+    panel.border = element_rect(color = "black", fill = NA, linewidth = 0.4),
+    plot.title = element_text(size = 11),
+    axis.text.y = element_text(size = 8) ,                      
+    axis.text.x = element_text(size = 8, angle = 45, hjust = 1),
+    axis.title = element_text(size = 8),             
+    legend.title = element_text(size = 7),
+    legend.text = element_text(size = 7)
+  )
+i_VS_i_KD_i_WT_avg
+
+# jpeg("./i_VS_i_mut_i_WT_CM_RESILT2.jpeg",  width = 2000, height = 1600)
+# i_VS_i_mut_i_WT
+# dev.off()
+# i_VS_i_mut_i_WT
+
+corr_KD = cor(KD_dwnsm_filtered_for_candidates_seq_WT_avgs$log2_FC_KD_WTavg1_rnaCorr,
+                     KD_dwnsm_filtered_for_candidates_seq_WT_avgs$log2_rna_corr_WT_avg2, 
+                     method = "pearson")
+
+ggsave(filename = "i_VS_i_KD_i_WT_NEWAVG.tiff",
+       i_VS_i_KD_i_WT_avg,
+       width = 89, height = 80, units = "mm",
+       dpi = 600,
+       compression = "lzw")
+
+
+write.csv(KD_dwnsm_filtered_for_candidates_seq_WT_avgs,
+          "./KD_dwnsm_filtered_for_candidates_seq_WT_avgs.csv",
+          row.names = FALSE)
+
+
+```
+
+
+
+#MT
+
+
+1.  take the WT replicates from KD dwnsm filtered and get avg1 =  (WT1, WT2, WT3)/3 and avg 2 =  (WT4, WT5, WT6)/3. these are averages not logs
+2. get log avg 1 and log avg2
+3. TI_avg1 = resid(lm(log(avg1) ~ tpm WT)), repeat for avg2 with same tpm WT
+4. FC = log2_KD_initiation (not yet rna corrected) − log(avg1) 
+5. RNA correct the FC wtih resid(lm(FC ~ tpm FC))
+6. plot rna corrected FC vs TI_avg2 (note i dont actually use TI avg 1)
+
+manual averages treat the NAs as 0s, and it includes them. so if there were all NAs for 3 replicates, there were all 0s
+
+To make the weka table, will need to adapt the pool starts etc section for this new rna corrected table
+
+
+Its hard to tell which fold changes are real: some are made from pseudocount WT initiation but have a very low other wt rep, while others are made from pseudocount wt initiation but have another not so low wt rep. and even then, the fold change that happens can be big because it goes from extremely small wt intaition to just 1 read in MT. hard to differentiate which is reliable, so set filter for just those that are observed. This way, even if there are just small reads in the wt, it is confident across replicates that the wt intiation is accurately reflected
+
+```{r}
+library(dplyr)
+MT_dwnsm_filtered_for_candidates_seq = read.csv("./MT_dwnsm_filtered_for_candidates_seq_lm_RNA_corr_RESULT2.csv")
+
+MT_df = MT_dwnsm_filtered_for_candidates_seq %>% 
+  dplyr::select(mut_5G81,
+                mut_5G82,
+                mut_5G83,
+                WT1,
+                WT2,
+                WT3)
+
+MT_df[is.na(MT_df)] = 0
+
+#replace the NA with 0
+#to get KD initiation i did na.rm in teh sum, then divided by 4, so this essentially treats the NA as a 0
+#here, because of the data structure, im going to replace them with 0, is the same thing
+
+WT_only_df = MT_dwnsm_filtered_for_candidates_seq %>%
+  dplyr::select(WT1,
+         WT2,
+         WT3)
+
+WT_only_df[is.na(WT_only_df)] = 0
+
+
+cor_matrix = cor(WT_only_df, method = "spearman")
+
+MT_cols = c("mut_5G81", "mut_5G82", "mut_5G83")
+WT_2 = c("WT2")
+WT_avg13 = c("WT1", "WT3")
+
+wt_2_count = as.numeric(MT_df[, WT_2] > 0)
+WT_avg13_count = rowSums(MT_df[, WT_avg13] > 0)   
+MT_cols_count = rowSums(MT_df[, MT_cols] > 0)
+
+keep = wt_2_count >= 1 & WT_avg13_count >= 2 & MT_cols_count >= 2
+
+MT_df = cbind(MT_df,
+              MT_dwnsm_filtered_for_candidates_seq$GeneID,
+              MT_dwnsm_filtered_for_candidates_seq$TranscriptID,
+              MT_dwnsm_filtered_for_candidates_seq$start_ID)
+
+colnames(MT_df)[7:9] = c("GeneID", "TranscriptID", "start_ID")
+
+MT_df_filtered = MT_df[keep,]
+
+
+MT_df_filtered$WT_avg13 = (as.numeric(MT_df_filtered$WT1) + as.numeric(MT_df_filtered$WT3))/2
+
+#note: unless i drop the  i will end up RNA correcting a row with 0 reads if there were NAs in all 3 replicates
+#also i need to have avg 1 and avg 2 in x and y axis for this plot
+#so drop the row if either avg1 or avg2 is 0s
+
+MT_df_filtered$log2_WT2 = log2(MT_df_filtered$WT2)
+MT_df_filtered$log2_WT_avg13 = log2(MT_df_filtered$WT_avg13)
+
+MT_dwnsm_filtered_for_candidates_seq_WT_avgs = left_join(MT_df_filtered,
+                        MT_dwnsm_filtered_for_candidates_seq,
+                        by = c("GeneID", "TranscriptID", "start_ID"))
+
+lm_wt1 = lm(log2_WT2 ~ log2_WT_mean_tpm, 
+             data = MT_dwnsm_filtered_for_candidates_seq_WT_avgs)
+
+MT_dwnsm_filtered_for_candidates_seq_WT_avgs$log2_rna_corr_WT2 = residuals(lm_wt1)
+
+
+lm_wt2 = lm(log2_WT_avg13 ~ log2_WT_mean_tpm, #lm will drop rows quietly if NAs are present, though there shouldnt be with filters above
+             data = MT_dwnsm_filtered_for_candidates_seq_WT_avgs)
+
+MT_dwnsm_filtered_for_candidates_seq_WT_avgs$log2_rna_corr_WT_avg13 = residuals(lm_wt2)
+
+
+#get new FC = log2_KD_initiation (not yet rna corrected) − log(avg1) 
+MT_dwnsm_filtered_for_candidates_seq_WT_avgs$log2_FC_MT_WTavg13 = MT_dwnsm_filtered_for_candidates_seq_WT_avgs$log2_mut_initiation - MT_dwnsm_filtered_for_candidates_seq_WT_avgs$log2_WT_avg13
+
+
+#rna correct the FC
+lm_fc_avg2 = lm(log2_FC_MT_WTavg13 ~ RNA_log2fc, 
+             data = MT_dwnsm_filtered_for_candidates_seq_WT_avgs)
+
+MT_dwnsm_filtered_for_candidates_seq_WT_avgs$log2_FC_MT_WTavg13_rnaCorr = residuals(lm_fc_avg2)
+
+
+#plot rna corrected FC vs TI_avg2 (note i dont actually use TI avg 1)
+
+library(ggplot2)
+i_VS_i_MT_i_WT_avg = ggplot(data = MT_dwnsm_filtered_for_candidates_seq_WT_avgs, 
+                        mapping = aes(x = log2_rna_corr_WT2,
+                                      y = log2_FC_MT_WTavg13_rnaCorr)) +
+  geom_hline(yintercept = 0, linewidth = 0.25, color = "grey70") +    
+  geom_vline(xintercept = 0, linewidth = 0.25, color = "grey70") +
+  geom_point(shape = 21, fill = "white", color = "black", stroke = 0.2, size = 1)+
+  labs(title = str_wrap("Fold Change in Translation Initiation Correlated with \nWild-Type Translation Initiation in mutant", width = 40),
+       x = "Wild-Type Translation Initiation (log base 2)",
+       y = "Fold Change in Translation Initiation (log base 2)")+
+  theme_bw(base_size = 7, base_family = "Helvetica") +
+  theme(
+    panel.grid = element_blank(), 
+    panel.border = element_rect(color = "black", fill = NA, linewidth = 0.4),
+    plot.title = element_text(size = 11),
+    axis.text.y = element_text(size = 8) ,                      
+    axis.text.x = element_text(size = 8, angle = 45, hjust = 1),
+    axis.title = element_text(size = 8),             
+    legend.title = element_text(size = 7),
+    legend.text = element_text(size = 7)
+  )
+i_VS_i_MT_i_WT_avg
+
+corr_MT = cor(MT_dwnsm_filtered_for_candidates_seq_WT_avgs$log2_FC_MT_WTavg13_rnaCorr,
+                     MT_dwnsm_filtered_for_candidates_seq_WT_avgs$log2_rna_corr_WT2, 
+                     method = "pearson")
+
+ggsave(filename = "i_VS_i_MT_i_WT_NEWAVG.tiff",
+       i_VS_i_MT_i_WT_avg,
+       width = 89, height = 80, units = "mm",
+       dpi = 600,
+       compression = "lzw")
+
+
+write.csv(MT_dwnsm_filtered_for_candidates_seq_WT_avgs,
+          "MT_dwnsm_filtered_for_candidates_seq_WT_avgs.csv",
+          row.names = FALSE)
+
+
+corr_MT1 = cor(MT_dwnsm_filtered_for_candidates_seq_WT_avgs$log2_WT_initiation_corrected_v2,
+                     MT_dwnsm_filtered_for_candidates_seq_WT_avgs$log2_rna_corr_WT2, 
+                     method = "spearman")
+
+corr_MT2 = cor(MT_dwnsm_filtered_for_candidates_seq_WT_avgs$log2_WT_initiation_corrected_v2,
+                     MT_dwnsm_filtered_for_candidates_seq_WT_avgs$log2_rna_corr_WT_avg13, 
+                     method = "spearman")
+
+
+
+```
+
+
+
+#KD pool starts, log rel pos, gc content
+
+after running in weka
+WT TI + seq features = 0.37
+WT TI alone = 0.32
+seq features alone = 0.27
+
+```{r}
+KD_dwnsm_filtered_for_candidates_seq_WT_avgs = read.csv("./KD_dwnsm_filtered_for_candidates_seq_WT_avgs.csv")
+
+#log rel pos (normal distribution)
+KD_dwnsm_filtered_for_candidates_seq_WT_avgs$log_rel_pos = log2(as.numeric(KD_dwnsm_filtered_for_candidates_seq_WT_avgs$rel_pos))
+
+
+#gc content
+# up_5_cols = 145:149
+# down_5_cols = 150:154
+
+get_gc_content = function(nts) {
+  nts = toupper(as.character(nts))
+  nts = nts[!is.na(nts) & nts != ""]
+  if (length(nts) == 0) 
+    {return(NA)
+  }
+  return(sum(nts %in% c("G", "C")) / length(nts))
+}
+
+# Apply across rows for each window
+# KD_dwnsm_filtered_for_candidates_seq_groups_sampled$gc_up5   = apply(KD_dwnsm_filtered_for_candidates_seq_groups_sampled[, 145:149], 1, gc_content)
+# KD_dwnsm_filtered_for_candidates_seq_groups_sampled$gc_down5 = apply(KD_dwnsm_filtered_for_candidates_seq_groups_sampled[, 150:154], 1, gc_content)
+
+gc_cols = 163:172
+
+KD_dwnsm_filtered_for_candidates_seq_WT_avgs$local_gc = apply(KD_dwnsm_filtered_for_candidates_seq_WT_avgs[gc_cols], 1, get_gc_content)
+
+#gc content of entire utr
+#seq col is the tx sequence
+#need to get the utr sequence: strsplit the tx seq, grab first n (n = utr length), count g's and c's
+# i = 1
+KD_dwnsm_filtered_for_candidates_seq_WT_avgs$utr5_gc_content = NA
+KD_dwnsm_filtered_for_candidates_seq_WT_avgs$utr5_seq = NA
+
+for(i in 1:nrow(KD_dwnsm_filtered_for_candidates_seq_WT_avgs)){
+  tx_bases = strsplit(KD_dwnsm_filtered_for_candidates_seq_WT_avgs$seq[i], "")[[1]]
+  utr5_len = KD_dwnsm_filtered_for_candidates_seq_WT_avgs$X5.UTRLength[i]
+  utr5_bases = tx_bases[1:utr5_len]
+  KD_dwnsm_filtered_for_candidates_seq_WT_avgs$utr5_gc_content[i] = get_gc_content(utr5_bases)
+  KD_dwnsm_filtered_for_candidates_seq_WT_avgs$utr5_seq[i] = paste(utr5_bases, collapse = "")
+}
+
+
+KD_dwnsm_filtered_for_candidates_seq_WT_avgs$X5.UTRLength.x = as.numeric(KD_dwnsm_filtered_for_candidates_seq_WT_avgs$X5.UTRLength.x)
+KD_dwnsm_filtered_for_candidates_seq_WT_avgs$log2_5UTR_length = log2(KD_dwnsm_filtered_for_candidates_seq_WT_avgs$X5.UTRLength.x)
+
+#pooling starts
+AUA_AUC_AUU = c("AUA", "AUC", "AUU")
+AGG_AAG = c("AGG", "AAG")
+
+#pool starts
+KD_dwnsm_filtered_for_candidates_seq_WT_avgs %>% 
+  group_by(start_type) %>% 
+  summarise(count = n())
+
+KD_dwnsm_filtered_for_candidates_seq_WT_avgs_groups = KD_dwnsm_filtered_for_candidates_seq_WT_avgs %>% 
+  mutate(start_group = case_when(
+    start_type %in% AUA_AUC_AUU ~ "AUA_AUC_AUU",
+    start_type %in% AGG_AAG ~ "AGG_AAG",
+    TRUE ~ start_type))
+
+
+KD_dwnsm_filtered_for_candidates_seq_WT_avgs_groups %>% 
+  group_by(start_group) %>% 
+  summarise(count = n())
+
+features_for_weka_FC = KD_dwnsm_filtered_for_candidates_seq_WT_avgs_groups %>% 
+  dplyr::select(
+    log2_WT_initiation_corrected_v2,
+    start_type,
+    RNA_log2fc,
+                log2_5UTR_length,
+                start_group,
+                log_rel_pos,
+                kozak_score,
+                local_gc,
+                utr5_gc_content,
+    corrected_init_log2fc_v2,
+    log2_rna_corr_WT_avg1,
+    log2_rna_corr_WT_avg2,
+        log2_FC_KD_WTavg1_rnaCorr)
+
+#supp info
+KD_5UTR_TI_RESULT2 = KD_dwnsm_filtered_for_candidates_seq_WT_avgs_groups %>% 
+  dplyr::select(GeneID,
+                TranscriptID,
+                start_type,
+                frame,
+                log2_WT_initiation_corrected_v2,
+                log2_KD_initiation_corrected_v2,
+                corrected_init_log2fc_v2,
+                start_type,
+                RNA_log2fc,
+                log2_5UTR_length,
+                start_group,
+                log_rel_pos,
+                kozak_score,
+                local_gc,
+                utr5_gc_content,
+                log2_rna_corr_WT_avg1,
+                log2_rna_corr_WT_avg2,
+                log2_FC_KD_WTavg1_rnaCorr)
+
+write.csv(KD_5UTR_TI_RESULT2,
+          "KD_5UTR_TI_RESULT2_supp.csv",
+          row.names = FALSE)
+
+
+#intercorrleation matrix
+cols_for_interactions = c("log2_rna_corr_WT_avg2",
+                          "log2_5UTR_length",
+                          # "start_group", #not numeric
+                          "log_rel_pos",
+                          "kozak_score",
+                          "local_gc")
+
+#nothing greater than 0.8 in thsi matrix
+
+variables = features_for_weka_FC[, cols_for_interactions]
+KD_cor_matrix = cor(variables, method = "spearman")
+cor(variables, method = "pearson")
+
+write.csv(features_for_weka_FC,
+          "./KD_features_for_weka_RESULT2_NEWAVG.csv",
+          row.names = FALSE)
+
+
+
+```
+
+
+
+
+
+#MT pool starts, log rel pos, gc content
+
+```{r}
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+library(stringr)
+
+MT_dwnsm_filtered_for_candidates_seq_WT_avgs = read.csv("./MT_dwnsm_filtered_for_candidates_seq_WT_avgs.csv")
+
+
+
+#log rel pos (normal distribution)
+MT_dwnsm_filtered_for_candidates_seq_WT_avgs$log_rel_pos = log2(as.numeric(MT_dwnsm_filtered_for_candidates_seq_WT_avgs$rel_pos))
+
+#gc content
+# up_5_cols = 147:151
+# down_5_cols = 142:146
+
+get_gc_content = function(nts) {
+  nts = toupper(as.character(nts))
+  nts = nts[!is.na(nts) & nts != ""]
+  if (length(nts) == 0) 
+    {return(NA)
+  }
+  return(sum(nts %in% c("G", "C")) / length(nts))
+}
+
+# Apply across rows for each window
+# MT_dwnsm_filtered_for_candidates_seq_WT_avgs_groups_sampled$gc_up5   = apply(MT_dwnsm_filtered_for_candidates_seq_WT_avgs_groups_sampled[, 147:151], 1, get_gc_content)
+# MT_dwnsm_filtered_for_candidates_seq_WT_avgs_groups_sampled$gc_down5 = apply(MT_dwnsm_filtered_for_candidates_seq_WT_avgs_groups_sampled[, 142:146], 1, get_gc_content)
+
+gc_cols = 155:164  
+
+MT_dwnsm_filtered_for_candidates_seq_WT_avgs$local_gc = apply(MT_dwnsm_filtered_for_candidates_seq_WT_avgs[gc_cols], 1, get_gc_content)
+
+#gc content of entire utr
+#seq col is the tx sequence
+#need to get the utr sequence: strsplit the tx seq, grab first n (n = utr length), count g's and c's
+# i = 1
+MT_dwnsm_filtered_for_candidates_seq_WT_avgs$utr5_gc_content = NA
+MT_dwnsm_filtered_for_candidates_seq_WT_avgs$utr5_seq = NA
+
+for(i in 1:nrow(MT_dwnsm_filtered_for_candidates_seq_WT_avgs)){
+  tx_bases = strsplit(MT_dwnsm_filtered_for_candidates_seq_WT_avgs$seq[i], "")[[1]]
+  utr5_len = MT_dwnsm_filtered_for_candidates_seq_WT_avgs$X5.UTRLength[i]
+  utr5_bases = tx_bases[1:utr5_len]
+  MT_dwnsm_filtered_for_candidates_seq_WT_avgs$utr5_gc_content[i] = get_gc_content(utr5_bases)
+  MT_dwnsm_filtered_for_candidates_seq_WT_avgs$utr5_seq[i] = paste(utr5_bases, collapse = "")
+}
+
+
+
+MT_dwnsm_filtered_for_candidates_seq_WT_avgs$X5.UTRLength.x = as.numeric(MT_dwnsm_filtered_for_candidates_seq_WT_avgs$X5.UTRLength.x)
+MT_dwnsm_filtered_for_candidates_seq_WT_avgs$log2_5UTR_length = log2(MT_dwnsm_filtered_for_candidates_seq_WT_avgs$X5.UTRLength.x)
+
+#----
+#pooling starts
+AUA_AUC_AUU = c("AUA", "AUC", "AUU") 
+AGG_AAG = c("AGG", "AAG")
+
+#pool starts
+MT_dwnsm_filtered_for_candidates_seq_WT_avgs %>% 
+  group_by(start_type) %>% 
+  summarise(count = n())
+
+MT_dwnsm_filtered_for_candidates_seq_WT_avgs_groups = MT_dwnsm_filtered_for_candidates_seq_WT_avgs %>% 
+  mutate(start_group = case_when(
+    # start_type %in% group4 ~ "AGG_AAG",
+    start_type %in% AUA_AUC_AUU ~ "AUA_AUC_AUU",
+    start_type %in% AGG_AAG ~ "AGG_AAG",
+    TRUE ~ start_type))
+
+MT_dwnsm_filtered_for_candidates_seq_WT_avgs_groups %>% 
+  group_by(start_group) %>% 
+  summarise(count = n())
+
+features_for_weka_FC = MT_dwnsm_filtered_for_candidates_seq_WT_avgs_groups %>% 
+  dplyr::select(    log2_WT_initiation_corrected_v2,
+                    start_type,
+                    RNA_log2fc,
+                log2_5UTR_length,
+                start_group,
+                log_rel_pos,
+                kozak_score,
+                local_gc,
+                utr5_gc_content,
+    corrected_init_log2fc_v2,
+    log2_rna_corr_WT2,
+    log2_rna_corr_WT_avg13,
+    log2_FC_MT_WTavg13_rnaCorr)
+
+
+#supp_info_table: 
+MT_5UTR_TI_RESULT2 = MT_dwnsm_filtered_for_candidates_seq_WT_avgs_groups %>% 
+  dplyr::select(GeneID,
+                TranscriptID,
+                start_type,
+                frame,
+                log2_WT_initiation_corrected_v2,
+                log2_MT_initiation_corrected_v2,
+                corrected_init_log2fc_v2,
+                start_type,
+                RNA_log2fc,
+                log2_5UTR_length,
+                start_group,
+                log_rel_pos,
+                kozak_score,
+                local_gc,
+                utr5_gc_content,
+                log2_rna_corr_WT2,
+                log2_rna_corr_WT_avg13,
+                log2_FC_MT_WTavg13_rnaCorr)
+
+write.csv(MT_5UTR_TI_RESULT2,
+          "MT_5UTR_TI_RESULT2_supp.csv",
+          row.names = FALSE)
+
+
+
+#intercorrleation matrix
+cols_for_interactions = c("log2_rna_corr_WT2",
+                          "log2_5UTR_length",
+                          # "start_group", #not numeric
+                          "log_rel_pos",
+                          "kozak_score",
+                          "local_gc")
+
+cor.test(features_for_weka_FC$local_gc, features_for_weka_FC$log2_FC_MT_WTavg13_rnaCorr)
+
+variables = features_for_weka_FC[, cols_for_interactions]
+MT_cor_matrix = cor(variables, method = "spearman")
+
+write.csv(features_for_weka_FC,
+          "./MT_features_for_weka_RESULT2_NEWAVG.csv",
+          row.names = FALSE)
+
+
+
+```
+
+
+
+
+#features for GSEA
+
+```{r}
+
+
+KD_dwnsm_filtered_for_candidates_seq_WT_avgs = read.csv("./KD_dwnsm_filtered_for_candidates_seq_WT_avgs.csv")
+
+KD_dwnsm_filtered_for_candidates_seq_WT_avgs$log_rel_pos = log2(as.numeric(KD_dwnsm_filtered_for_candidates_seq_WT_avgs$rel_pos))
+
+
+features_for_GSEA_KD = KD_dwnsm_filtered_for_candidates_seq_WT_avgs %>%
+  filter(start_type == "CDS_AUG") %>% 
+  dplyr::select(GeneID,
+                log_rel_pos,
+                log2_WT_initiation_corrected_v2)
+
+write.csv(features_for_GSEA_KD,
+          "./KD_features_for_GSEA_RESULT2_NEWAVGS.csv",
+          row.names = FALSE)
+
+length(unique(features_for_GSEA_KD$GeneID))
+
+
+
+MT_dwnsm_filtered_for_candidates_seq_WT_avgs = read.csv("./MT_dwnsm_filtered_for_candidates_seq_WT_avgs.csv")
+MT_dwnsm_filtered_for_candidates_seq_WT_avgs$log_rel_pos = log2(as.numeric(MT_dwnsm_filtered_for_candidates_seq_WT_avgs$rel_pos))
+
+
+features_for_GSEA_MT = MT_dwnsm_filtered_for_candidates_seq_WT_avgs %>%
+  filter(start_type == "CDS_AUG") %>% 
+  dplyr::select(GeneID,
+                # log_rel_pos,
+                log2_WT_initiation_corrected_v2)
+
+write.csv(features_for_GSEA_MT,
+          "./MT_features_for_GSEA_RESULT2_NEWAVGS.csv",
+          row.names = FALSE)
+
+write.table(features_for_GSEA_MT, "MT_features_for_GSEA_RESULT2_NEWAVGS2.rnk",
+            sep = "\t", row.names = FALSE, col.names = FALSE, quote = FALSE)
+
+length(unique(features_for_GSEA_MT$GeneID))
+
+length(readLines("MT_features_for_GSEA_RESULT2_NEWAVGS2.rnk"))
+
+```
+
+
+
+#TE FC MITO
+
+
+```{r}
+TE_down_mito = read.csv("TE_DOWN_MITO_CV.csv",
+                        sep = ",",
+                        header = TRUE)
+
+colnames(TE_down_mito)
+
+TE_down_mito = TE_down_mito %>% 
+  filter(TE_FC < 0)
+
+num_genes = length(unique(TE_down_mito$GeneID))
+
+MT_dwnsm_filtered_for_candidates_seq_WT_avgs= read.csv("./MT_dwnsm_filtered_for_candidates_seq_WT_avgs.csv")
+
+MT_starts = MT_dwnsm_filtered_for_candidates_seq_WT_avgs %>% 
+  select(GeneID,
+         TranscriptID,
+         start_ID,
+         rel_pos,
+         start_type)
+
+TE_down_mito_filtered =  inner_join(x = MT_starts, 
+                                   y = TE_down_mito,
+                                   by = c("GeneID", "start_type", "rel_pos" = "Position_5UTR"))
+
+num_genes_filtered = length(unique(TE_down_mito_filtered$GeneID))
+
+#group by Gene
+#for sanity check, get number of positive TI FCs per gene, and number of starts per gene
+#to filter:
+#TI_FC is a vector of TI_FCs for that gene
+#start_type is a vector of start types for that gene
+#TI_FC > 0 & start_type != "CDS_AUG", na.rm = TRUE) returns all starts for which there is a positive TI FC AND the start type isnt CDS AUG
+#eg if there are 3 starts in this: ACG, AAG, CDS_AUG with TI_FC = 1.5, -0.8 and -1.9, then we get TRUE, TRUE, FALSE
+#any will collapse a vector of logical TRUE/FALSE values into TRUE if one of those logical values is TRUE
+#so if the only value in there is false, the gene is dropped (eg if CDS AUG is the only positive one there)
+#if there are no positive TI_FCs then the gene is also dropped
+
+
+TE_down_mito_filtered_2 = TE_down_mito_filtered %>% 
+  group_by(GeneID) %>%
+  mutate(n_starts = n(),
+         n_positive_starts = sum(TI_FC > 0, na.rm = TRUE)) %>%
+  filter(any(TI_FC > 0 & start_type != "CDS_AUG", na.rm = TRUE)) %>% 
+  ungroup() %>% 
+  select(comment,
+         GeneID,
+         TranscriptID.x,
+         GeneName.x,
+         GeneDescription.x,
+         start_type,
+         rel_pos,
+         RNA_FC,
+         TI_WT,
+         TI_FC,
+         TE_FC,
+         X5UTR.Length,
+         Kozak,
+         GC_local,
+         GC_global5UTR,
+         Frame,
+         GOCC,
+         GOCC.1,
+         MitoCarta3.0_Evidence,
+         MitoCarta3.0_SubMitoLocalization,
+         MitoCarta3.0_MitoPathways,
+         ProteinLength,
+         Total,
+         n_starts,
+         n_positive_starts)
+
+
+num_genes_filtered2 = length(unique(TE_down_mito_filtered_2$GeneID))
+
+TE_down_mito_filtered_2$mito_flag = 1
+
+
+write.csv(TE_down_mito_filtered_2,
+          "TE_down_mito_filtered.csv",
+          row.names = FALSE)
+
+```
+
+
+
+#supp info files
+```{r}
+
+#files to redo modelling (result2): done above ()
+#files to show intiation vs elongation (result1 set)
+
+te_data = read.csv("te_fc.csv",
+                   sep = ",",
+                   header = TRUE)
+
+TE_down_mito_filtered_2 = read.csv("TE_down_mito_filtered.csv")
+
+TE_down_mito_genes = TE_down_mito_filtered_2 %>% 
+  select(GeneID, mito_flag)
+
+
+MT_5UTR_TI_RESULT2 = read.csv("MT_5UTR_TI_RESULT2_supp.csv",
+                              sep = ",",
+                              header = TRUE)
+
+MT_5UTR_TI_RESULT2_te = left_join(x = MT_5UTR_TI_RESULT2,
+                                  y = te_data,
+                                  by = "GeneID")
+
+
+MT_5UTR_TI_RESULT2_mito = left_join(x = MT_5UTR_TI_RESULT2_te,
+                                  y = TE_down_mito_genes,
+                                  by = "GeneID")
+
+
+colnames(MT_5UTR_TI_RESULT2_mito)[5:7] = c("WT_initiation",
+                                      "MT_initiation",
+                                      "log2fc_initiation")
+
+
+colnames(MT_5UTR_TI_RESULT2_mito)[15:17] = c("WT_initiation_rep2",
+                                      "WT_initiation_avg_rep_1_and_3",
+                                      "log2fc_intiation_MT_WTrep_1_and_3")
+
+write.csv(MT_5UTR_TI_RESULT2_mito,
+          "MT_5UTR_TI_RESULT2_mito.csv",
+          row.names = FALSE)
+
+
+
+###KD
+KD_5UTR_TI_RESULT2 = read.csv("KD_5UTR_TI_RESULT2_supp.csv")
+
+colnames(KD_5UTR_TI_RESULT2)[5:7] = c("WT_initiation",
+                                      "KD_initiation",
+                                      "log2fc_initiation")
+
+colnames(KD_5UTR_TI_RESULT2)[15:17] = c("WT_initiation_avg1",
+                                      "WT_initiation_avg2",
+                                      "log2fc_intiation_KD_WTavg1")
+
+
+write.csv(KD_5UTR_TI_RESULT2,
+          "KD_5UTR_TI_RESULT2_anno.csv",
+          row.names = FALSE)
+
+
+##########initiation vs elongation files
+
+
+####MT
+
+downsm_ratios_psite_occupied_MT = read.csv("./downsm_ratios_psite_occupied.csv",
+                                        sep = ",",
+                                        header = TRUE)
+
+cols_of_interest_MT = downsm_ratios_psite_occupied_MT %>% 
+  dplyr::select(GeneID,
+                TranscriptID,
+                start_ID,
+                rel_pos,
+                X5.UTRLength.x)
+
+
+
+MT_dwnsm_filtered_for_candidates_lm_RNA_corr_RESULT1 = read.csv("MT_dwnsm_filtered_for_candidates_lm_RNA_corr_RESULT1.csv")
+
+MT_dwnsm_filtered_for_candidates_lm_RNA_corr_RESULT1$start_type = substr(MT_dwnsm_filtered_for_candidates_lm_RNA_corr_RESULT1$start_ID,
+                                                         start = 0,
+                                                         stop = 3)
+
+
+MT_dwnsm_filtered_for_candidates_lm_RNA_corr_RESULT1$start_type = toupper(gsub("t", "u", MT_dwnsm_filtered_for_candidates_lm_RNA_corr_RESULT1$start_type))
+
+MT_dwnsm_filtered_for_candidates_lm_RNA_corr_RESULT1$start_type[MT_dwnsm_filtered_for_candidates_lm_RNA_corr_RESULT1$start_type == "DIS"] = "CDS_AUG"
+
+colnames(MT_dwnsm_filtered_for_candidates_lm_RNA_corr_RESULT1)
+
+MT_5UTR_TI_init_elong_result1_preJoin = left_join(x = MT_dwnsm_filtered_for_candidates_lm_RNA_corr_RESULT1,
+                                                  y = cols_of_interest_MT,
+                                                  by = c("GeneID", "TranscriptID", "start_ID"))
+
+sum(is.na(MT_5UTR_TI_init_elong_result1_preJoin$rel_pos))
+
+MT_5UTR_TI_init_elong_result1 = MT_5UTR_TI_init_elong_result1_preJoin %>% 
+  dplyr::select(GeneID,
+                TranscriptID,
+                GeneName,
+                start_type,
+                rel_pos,
+                X5.UTRLength.x,
+                log2_WT_initiation_corrected_v2,
+                log2_WT_elongation_corrected_v2)
+
+colnames(MT_5UTR_TI_init_elong_result1) = c("GeneID",
+                                            "TranscriptID",
+                                            "GeneName",
+                                            "start_type",
+                                            "rel_pos_from_5prime",
+                                            "Five_prime_utr_length",
+                                            "WT_initiation",
+                                            "WT_elongation")
+
+write.csv(MT_5UTR_TI_init_elong_result1,
+          "MT_5UTR_TI_init_elong_result1_supp.csv",
+          row.names = FALSE)
+
+
+
+
+####KD
+downsm_ratios_psite_occupied_KD = read.csv("./downsm_ratios_psite_occupied_KD.csv",
+                                        sep = ",",
+                                        header = TRUE)
+
+
+cols_of_interest_KD = downsm_ratios_psite_occupied_KD %>% 
+  dplyr::select(GeneID,
+                TranscriptID,
+                start_ID,
+                rel_pos,
+                X5.UTRLength.x)
+
+KD_dwnsm_filtered_for_candidates_lm_RNA_corr_RESULT1 = read.csv("KD_dwnsm_filtered_for_candidates_lm_RNA_corr_RESULT1.csv")
+
+KD_dwnsm_filtered_for_candidates_lm_RNA_corr_RESULT1$start_type = substr(KD_dwnsm_filtered_for_candidates_lm_RNA_corr_RESULT1$start_ID,
+                                                         start = 0,
+                                                         stop = 3)
+
+
+KD_dwnsm_filtered_for_candidates_lm_RNA_corr_RESULT1$start_type = toupper(gsub("t", "u", KD_dwnsm_filtered_for_candidates_lm_RNA_corr_RESULT1$start_type))
+
+KD_dwnsm_filtered_for_candidates_lm_RNA_corr_RESULT1$start_type[KD_dwnsm_filtered_for_candidates_lm_RNA_corr_RESULT1$start_type == "DIS"] = "CDS_AUG"
+
+colnames(KD_dwnsm_filtered_for_candidates_lm_RNA_corr_RESULT1)
+
+KD_5UTR_TI_init_elong_result1_preJoin = left_join(x = KD_dwnsm_filtered_for_candidates_lm_RNA_corr_RESULT1,
+                                                  y = cols_of_interest_KD,
+                                                  by = c("GeneID", "TranscriptID", "start_ID"))
+
+sum(is.na(KD_5UTR_TI_init_elong_result1_preJoin$rel_pos))
+
+KD_5UTR_TI_init_elong_result1 = KD_5UTR_TI_init_elong_result1_preJoin %>% 
+  dplyr::select(GeneID,
+                TranscriptID,
+                GeneName,
+                start_type,
+                rel_pos,
+                X5.UTRLength.x,
+                log2_WT_initiation_corrected_v2,
+                log2_WT_elongation_corrected_v2)
+
+colnames(KD_5UTR_TI_init_elong_result1) = c("GeneID",
+                                            "TranscriptID",
+                                            "GeneName",
+                                            "start_type",
+                                            "rel_pos_from_5prime",
+                                            "Five_prime_utr_length",
+                                            "WT_initiation",
+                                            "WT_elongation")
+
+
+write.csv(KD_5UTR_TI_init_elong_result1,
+          "KD_5UTR_TI_init_elong_result1_supp.csv",
+          row.names = FALSE)
+
+```
+
+
+
+#FINAL FIG jul 28 2026
+
+
+
+#start codon occurrence
+
+
+```{r}
+MT_dwnsm_filtered_for_candidates_seq = read.csv("./MT_dwnsm_filtered_for_candidates_seq_WT_avgs.csv")
+KD_dwnsm_filtered_for_candidates_seq = read.csv("./KD_dwnsm_filtered_for_candidates_seq_WT_avgs.csv")
+
+
+WT_starts_MT = MT_dwnsm_filtered_for_candidates_seq %>% 
+  select(start_type) %>% 
+  group_by(start_type) %>% 
+  dplyr::summarize(MT = n())
+  
+WT_starts_KD = KD_dwnsm_filtered_for_candidates_seq %>% 
+  select(start_type) %>% 
+  group_by(start_type) %>% 
+  dplyr::summarize(KD = n())
+
+start_occurrences = inner_join(x = WT_starts_MT,
+                               y = WT_starts_KD,
+                               by = "start_type")
+
+start_occurrences_long = pivot_longer(data = start_occurrences,
+                                      cols = c("MT", "KD"),
+                                      names_to = "condition",
+                                      values_to = "frequency")
+
+start_occurrences_long$start_type = gsub("CDS_AUG", "CDS AUG",
+                                          start_occurrences_long$start_type)
+
+start_occurrences_long$start_type = factor(start_occurrences_long$start_type,
+                                       levels = c("CDS AUG",
+                                                  "AUG",
+                                                  "ACG",
+                                                  "GUG",
+                                                  "AUU",
+                                                  "CUG",
+                                                  "AUA",
+                                                  "UUG",
+                                                  "AUC",
+                                                  "AAG",
+                                                  "AGG"))
+
+
+start_codon_types_freqs = ggplot(data = start_occurrences_long,
+                             mapping = aes(x = start_type,
+                                           y = frequency,
+                                           fill = condition)) +
+  geom_bar(
+    stat = "identity",
+    position = position_dodge2(padding = 0.3, preserve = "single"),
+    width = 0.6,    # slightly wider bars
+    linewidth = 0.3,
+    color = "black"
+  )+
+  scale_fill_manual(values = c("MT" = "white",
+                               "KD" = "grey"),
+                    name   = "Condition",
+                    labels = c("MT" = "Mutant", "KD" = "Knockdown"))+
+  labs(title = "Start Codon Type Occurrences",
+       x = "Start codon",
+       y = "Frequency")+
+  scale_y_continuous(expand = expansion(mult = c(0, 0.05))) +
+  theme_bw(base_size = 7, base_family = "Helvetica") +
+  theme(
+    panel.grid = element_blank(), 
+    panel.border = element_rect(color = "black", fill = NA, linewidth = 0.4),
+    plot.title = element_text(size = 11),
+    axis.text.y = element_text(size = 8) ,                      
+    axis.text.x = element_text(size = 8, angle = 45, hjust = 1),
+    axis.title = element_text(size = 8),             
+    legend.title = element_text(size = 7),
+    legend.text = element_text(size = 7)
+  )
+
+
+start_codon_types_freqs
+
+ggsave("start_codon_bar_v2.tiff", 
+       start_codon_types_freqs,
+       width = 120, 
+       height = 80, 
+       units = "mm",
+       dpi = 600, 
+       compression = "lzw")
+```
+
+
+#average wt occupancy
+```{r}
+
+MT_dwnsm_filtered_for_candidates_seq = read.csv("./MT_dwnsm_filtered_for_candidates_seq_WT_avgs.csv")
+KD_dwnsm_filtered_for_candidates_seq = read.csv("./KD_dwnsm_filtered_for_candidates_seq_WT_avgs.csv")
+
+
+wt_TI_MT = MT_dwnsm_filtered_for_candidates_seq %>% 
+  select(start_type, log2_rna_corr_WT2) %>% 
+  group_by(start_type) %>% 
+  summarise(MT_avg = mean(log2_rna_corr_WT2),
+            MT_sem  = sd(log2_rna_corr_WT2) / sqrt(n()))
+
+wt_TI_KD = KD_dwnsm_filtered_for_candidates_seq %>% 
+  select(start_type, log2_rna_corr_WT_avg2) %>% 
+  group_by(start_type) %>% 
+  summarise(KD_avg = mean(log2_rna_corr_WT_avg2),
+            KD_sem = sd(log2_rna_corr_WT_avg2) / sqrt(n()))
+
+avg_WT_TI = inner_join(x = wt_TI_MT,
+                       y = wt_TI_KD,
+                       by = "start_type") %>% 
+  arrange(desc(KD_avg))
+
+print(avg_WT_TI$start_type)
+
+avg_WT_TI_long = pivot_longer(data = avg_WT_TI,
+                           cols = c(MT_avg, MT_sem, KD_avg, KD_sem),
+                           names_to = c("condition", ".value"),
+                           names_sep = "_")
+
+avg_WT_TI_long$start_type = gsub("CDS_AUG", "CDS AUG",
+                                          avg_WT_TI_long$start_type)
+
+avg_WT_TI_long$start_type = factor(avg_WT_TI_long$start_type,
+                                       levels = c("CDS AUG",
+                                                  "AUG",
+                                                  "CUG",
+                                                  "AUU",
+                                                  "GUG",
+                                                  "ACG",
+                                                  "UUG",
+                                                  "AUC",
+                                                  "AUA",
+                                                  "AAG",
+                                                  "AGG"))
+
+avg_WT_TI_plot = ggplot(data = avg_WT_TI_long,
+                             mapping = aes(x = start_type,
+                                           y = avg,
+                                           fill = condition)) +
+  geom_hline(yintercept = 0, linewidth = 0.25, color = "black") +    
+  geom_bar(
+    stat = "identity",
+    position = position_dodge(width = 0.5),
+    width = 0.6,    # slightly wider bars
+    linewidth = 0.3,
+    color = "black"
+  )+
+  geom_errorbar(
+    aes(ymin = avg - sem, 
+        ymax = avg + sem),
+    position = position_dodge(width = 0.5),
+    width = 0.3,
+    linewidth = 0.3)+
+  scale_fill_manual(values = c("MT" = "white",
+                               "KD" = "grey"),
+                    name   = "Condition",
+                    labels = c("MT" = "Wild-type in the mutant data", 
+                               "KD" = "Wild-type in the knockdown data"))+
+  labs(title = str_wrap("Average Wild-Type Translation Initiation Per Start Codon", width = 40),
+       x = "Start codon",
+       y = "Average Wild-Type Transltion Initiation")+
+  scale_y_continuous(expand = expansion(mult = c(0.05, 0.05))) +
+  theme_bw(base_size = 7, base_family = "Helvetica") +
+  theme(
+    panel.grid = element_blank(), 
+    panel.border = element_rect(color = "black", fill = NA, linewidth = 0.4),
+    plot.title = element_text(size = 11),
+    axis.text.y = element_text(size = 8) ,                      
+    axis.text.x = element_text(size = 8, angle = 45, hjust = 1),
+    axis.title = element_text(size = 8),             
+    legend.title = element_text(size = 7),
+    legend.text = element_text(size = 7)
+  )
+
+
+avg_WT_TI
+
+ggsave("avg_WT_TI_v2.tiff", 
+       avg_WT_TI_plot,
+       width = 120, 
+       height = 80, 
+       units = "mm",
+       dpi = 600, 
+       compression = "lzw")
+
+```
+
+
+
+#log2fc
+
+```{r}
+MT_dwnsm_filtered_for_candidates_seq_WT_avgs= read.csv("./MT_dwnsm_filtered_for_candidates_seq_WT_avgs.csv")
+KD_dwnsm_filtered_for_candidates_seq_WT_avgs = read.csv("./KD_dwnsm_filtered_for_candidates_seq_WT_avgs.csv")
+
+
+FC_MT = MT_dwnsm_filtered_for_candidates_seq_WT_avgs %>% 
+  select(start_type, log2_FC_MT_WTavg13_rnaCorr) %>% 
+  group_by(start_type) %>% 
+  summarise(MT_avg = mean(log2_FC_MT_WTavg13_rnaCorr),
+            MT_sem  = sd(log2_FC_MT_WTavg13_rnaCorr) / sqrt(n()))
+
+FC_KD = KD_dwnsm_filtered_for_candidates_seq_WT_avgs %>% 
+  select(start_type, log2_FC_KD_WTavg1_rnaCorr) %>% 
+  group_by(start_type) %>% 
+  summarise(KD_avg = mean(log2_FC_KD_WTavg1_rnaCorr),
+            KD_sem  = sd(log2_FC_KD_WTavg1_rnaCorr) / sqrt(n()))
+
+avg_FC = inner_join(x = FC_MT,
+                       y = FC_KD,
+                       by = "start_type")
+
+avg_FC_long = pivot_longer(data = avg_FC,
+                           cols = c(MT_avg, MT_sem, KD_avg, KD_sem),
+                           names_to = c("condition", ".value"),
+                           names_sep = "_")
+
+avg_FC_long$start_type <- gsub("CDS_AUG", "CDS AUG",
+                                          avg_FC_long$start_type)
+
+avg_FC_long$start_type = factor(avg_FC_long$start_type,
+                                       levels = c("CDS AUG",
+                                                  "AUG",
+                                                  "CUG",
+                                                  "AUU",
+                                                  "GUG",
+                                                  "ACG",
+                                                  "UUG",
+                                                  "AUC",
+                                                  "AUA",
+                                                  "AAG",
+                                                  "AGG"))
+
+avg_FC = ggplot(data = avg_FC_long,
+                             mapping = aes(x = start_type,
+                                           y = avg,
+                                           fill = condition)) +
+  geom_hline(yintercept = 0, linewidth = 0.25, color = "black") +    
+  geom_bar(
+    stat = "identity",
+    position = position_dodge(width = 0.5),
+    width = 0.5,    # slightly wider bars
+    linewidth = 0.3,
+    color = "black")+
+  geom_errorbar(
+    aes(ymin = avg - sem, 
+        ymax = avg + sem),
+    position = position_dodge(width = 0.5),
+    width = 0.3,
+    linewidth = 0.3)+
+  scale_fill_manual(values = c("MT" = "white",
+                               "KD" = "grey"),
+                    name   = "Condition")+
+  labs(title = "Average Fold Change in Translation Initiation per Start Codon",
+       x = "Start Codon",
+       y = "Average Fold Change in Translation Initiation (log base 2)")+
+  scale_y_continuous(expand = expansion(mult = c(0.05, 0.05))) +
+  theme_bw(base_size = 7, base_family = "Helvetica") +
+  theme(
+    panel.grid = element_blank(), 
+    panel.border = element_rect(color = "black", fill = NA, linewidth = 0.4),
+    plot.title = element_text(size = 11),
+    axis.text.y = element_text(size = 8) ,                      
+    axis.text.x = element_text(size = 8, angle = 45, hjust = 1),
+    axis.title = element_text(size = 8),             
+    legend.title = element_text(size = 7),
+    legend.text = element_text(size = 7)
+  )
+
+
+avg_FC
+
+ggsave("avg_FC_v2.tiff", 
+       avg_FC,
+       width = 120, 
+       height = 80, 
+       units = "mm",
+       dpi = 600, 
+       compression = "lzw")
+```
+
+
+#median FC
+```{r}
+MT_dwnsm_filtered_for_candidates_seq_WT_avgs= read.csv("./MT_dwnsm_filtered_for_candidates_seq_WT_avgs.csv")
+KD_dwnsm_filtered_for_candidates_seq_WT_avgs = read.csv("./KD_dwnsm_filtered_for_candidates_seq_WT_avgs.csv")
+
+
+FC_MT = MT_dwnsm_filtered_for_candidates_seq_WT_avgs %>% 
+  select(start_type, log2_FC_MT_WTavg13_rnaCorr) %>% 
+  group_by(start_type) %>% 
+  summarise(MT_med = median(log2_FC_MT_WTavg13_rnaCorr),
+            MT_lower  = quantile(log2_FC_MT_WTavg13_rnaCorr, 0.25),
+            MT_upper = quantile (log2_FC_MT_WTavg13_rnaCorr, 0.75))
+
+FC_KD = KD_dwnsm_filtered_for_candidates_seq_WT_avgs %>% 
+  select(start_type, log2_FC_KD_WTavg1_rnaCorr) %>% 
+  group_by(start_type) %>% 
+  summarise(KD_med = median(log2_FC_KD_WTavg1_rnaCorr),
+            KD_lower  = quantile(log2_FC_KD_WTavg1_rnaCorr, 0.25),
+            KD_upper = quantile (log2_FC_KD_WTavg1_rnaCorr, 0.75))
+
+med_FC = inner_join(x = FC_MT,
+                       y = FC_KD,
+                       by = "start_type")
+
+med_FC_long = pivot_longer(data = med_FC,
+                           cols = c(MT_med, MT_lower, MT_upper, KD_med, KD_lower, KD_upper),
+                           names_to = c("condition", ".value"),
+                           names_sep = "_")
+
+med_FC_long$start_type = gsub("CDS_AUG", "CDS AUG",
+                                          med_FC_long$start_type)
+
+med_FC_long$start_type = factor(med_FC_long$start_type,
+                                       levels = c("CDS AUG",
+                                                  "AUG",
+                                                  "CUG",
+                                                  "AUU",
+                                                  "GUG",
+                                                  "ACG",
+                                                  "UUG",
+                                                  "AUC",
+                                                  "AUA",
+                                                  "AAG",
+                                                  "AGG"))
+
+avg_FC = ggplot(data = med_FC_long,
+                             mapping = aes(x = start_type,
+                                           y = med,
+                                           fill = condition)) +
+  geom_hline(yintercept = 0, linewidth = 0.25, color = "black") +    
+  geom_bar(
+    stat = "identity",
+    position = position_dodge(width = 0.5),
+    width = 0.5,
+    linewidth = 0.3,
+    color = "black")+
+  geom_errorbar(
+    aes(ymin = lower, 
+        ymax = upper),
+    position = position_dodge(width = 0.5),
+    width = 0.3,
+    linewidth = 0.3)+
+  scale_fill_manual(values = c("MT" = "white",
+                               "KD" = "grey"),
+                    name   = "Condition")+
+  labs(title = "Average Fold Change in Translation Initiation per Start Codon",
+       x = "Start Codon",
+       y = "Average Fold Change in Translation Initiation (log base 2)")+
+  scale_y_continuous(expand = expansion(mult = c(0.05, 0.05))) +
+  theme_bw(base_size = 7, base_family = "Helvetica") +
+  theme(
+    panel.grid = element_blank(), 
+    panel.border = element_rect(color = "black", fill = NA, linewidth = 0.4),
+    plot.title = element_text(size = 11),
+    axis.text.y = element_text(size = 8) ,                      
+    axis.text.x = element_text(size = 8, angle = 45, hjust = 1),
+    axis.title = element_text(size = 8),             
+    legend.title = element_text(size = 7),
+    legend.text = element_text(size = 7)
+  )
+
+
+avg_FC
+
+ggsave("med_FC_v2.tiff",
+       avg_FC,
+       width = 120,
+       height = 80,
+       units = "mm",
+       dpi = 600,
+       compression = "lzw")
+```
+
+
+
+#R for FC individual features
+
+```{r}
+R_for_FC = read.csv("./R_for_FC_NEWAVGS.csv")
+
+colnames(R_for_FC)[2:3] = c("KD", "MT")
+R_for_FC$KD = as.numeric(R_for_FC$KD)
+R_for_FC$MT = as.numeric(R_for_FC$MT)
+
+R_for_FC = R_for_FC %>% 
+  dplyr::arrange(desc(KD)) %>% 
+  filter(Feature != "RNA_FC")
+
+factor_levels = R_for_FC$Feature
+
+R_for_FC$Feature = factor(R_for_FC$Feature,
+                          levels = factor_levels)
+
+R_for_FC_long = pivot_longer(data = R_for_FC,
+                           cols = c("KD", "MT"),
+                           names_to = c("condition"))
+
+R_for_FC_plot = ggplot(data = R_for_FC_long,
+                             mapping = aes(x = Feature,
+                                           y = value,
+                                           fill = condition)) +
+  geom_bar(
+    stat = "identity",
+    position = position_dodge2(padding = 0.3),
+    width = 0.5,
+    linewidth = 0.3,
+    color = "black"
+  )+
+  scale_fill_manual(values = c("MT" = "white",
+                               "KD" = "grey"),
+                    name   = "Condition",
+                    labels = c("MT" = "Mutant", "KD" = "Knockdown"))+
+  labs(title = "R For Each Feature Predicting Fold Change",
+       x = "Feature",
+       y = "Observed vs Predicted Correlation (R)")+
+  scale_y_continuous(expand = expansion(mult = c(0.05, 0.05))) +
+  geom_hline(yintercept = 0, linewidth = 0.3, color = "black") + 
+  theme_bw(base_size = 7, base_family = "Helvetica") +
+  theme(
+    panel.grid = element_blank(), 
+    panel.border = element_rect(color = "black", fill = NA, linewidth = 0.4),
+    plot.title = element_text(size = 11),
+    axis.text.y = element_text(size = 8) ,                      
+    axis.text.x = element_text(size = 8, angle = 45, hjust = 1),
+    axis.title = element_text(size = 8),             
+    legend.title = element_text(size = 7),
+    legend.text = element_text(size = 7)
+  )
+
+
+R_for_FC_plot
+
+ggsave("R_for_FC_plot_v2.tiff", 
+       R_for_FC_plot,
+       width = 120, 
+       height = 80, 
+       units = "mm",
+       dpi = 600, 
+       compression = "lzw")
+
+```
+
+
+#R for FC combined features
+
+```{r}
+R_for_FC_comb = read.csv("./R_for_FC_combined_features_NEWAVGS.csv")
+
+colnames(R_for_FC_comb)[2:3] = c("KD", "MT")
+R_for_FC_comb$KD = as.numeric(R_for_FC_comb$KD)
+R_for_FC_comb$MT = as.numeric(R_for_FC_comb$MT)
+
+R_for_FC_comb = R_for_FC_comb %>% 
+  dplyr::arrange(desc(KD)) 
+
+factor_levels = c("TI WT only",
+                  "TI WT and sequence features",
+                  "Sequence features only")
+
+R_for_FC_comb$Feature = factor(R_for_FC_comb$Feature,
+                          levels = factor_levels)
+
+R_for_FC_comb_long = pivot_longer(data = R_for_FC_comb,
+                           cols = c("KD", "MT"),
+                           names_to = c("condition"))
+
+R_for_FC_comb_plot = ggplot(data = R_for_FC_comb_long,
+                             mapping = aes(x = Feature,
+                                           y = value,
+                                           fill = condition)) +
+  geom_bar(
+    stat = "identity",
+    position = position_dodge2(padding = 0.3),
+    width = 0.5,
+    linewidth = 0.3,
+    color = "black"
+  )+
+  scale_fill_manual(values = c("MT" = "white",
+                               "KD" = "grey"),
+                    name   = "Condition",
+                    labels = c("MT" = "Mutant", "KD" = "Knockdown"))+
+  labs(title = "R For Each Feature Predicting Predicting Fold Change",
+       x = "Feature",
+       y = "Observed vs Predicted Correlation (R)")+
+  scale_y_continuous(expand = expansion(mult = c(0, 0.05))) +
+  theme_bw(base_size = 7, base_family = "Helvetica") +
+  theme(
+    panel.grid = element_blank(), 
+    panel.border = element_rect(color = "black", fill = NA, linewidth = 0.4),
+    plot.title = element_text(size = 11),
+    axis.text.y = element_text(size = 8) ,                      
+    axis.text.x = element_text(size = 8, angle = 45, hjust = 1, vjust = 1),
+    axis.title = element_text(size = 8),             
+    legend.title = element_text(size = 7),
+    legend.text = element_text(size = 7)
+  )+
+  scale_x_discrete(labels = function(x) str_wrap(x, width = 10))
+
+
+R_for_FC_comb_plot
+
+ggsave("R_for_FC_comb_plot_v2.tiff", 
+       R_for_FC_comb_plot,
+       width = 120, 
+       height = 80, 
+       units = "mm",
+       dpi = 600, 
+       compression = "lzw")
+
+```
+
+
+
+#R for TI WT using CDS AUG only
+
+```{r}
+#make CDS only df:
+KD_features_weka = read.csv("KD_features_for_weka_RESULT2_NEWAVG.csv")
+MT_features_weka = read.csv("MT_features_for_weka_RESULT2_NEWAVG.csv")
+
+
+KD_features_weka_cds = KD_features_weka %>% 
+  filter(start_type == "CDS_AUG")
+
+
+MT_features_weka_cds = MT_features_weka %>% 
+  filter(start_type == "CDS_AUG")
+
+
+write.csv(KD_features_weka_cds,
+          "KD_features_for_weka_RESULT2_NEWAVG_CDS.csv",
+          row.names = FALSE)
+
+write.csv(MT_features_weka_cds,
+          "MT_features_for_weka_RESULT2_NEWAVG_CDS.csv",
+          row.names = FALSE)
+
+
+#run in weka and get R
+R_for_TI_WT_CDS = read.csv("./R_for_TIWT_CDS_NEWAVGS.csv")
+
+
+colnames(R_for_TI_WT_CDS) = c("Feature", "KD", "MT")
+R_for_TI_WT_CDS$KD = as.numeric(R_for_TI_WT_CDS$KD)
+R_for_TI_WT_CDS$MT = as.numeric(R_for_TI_WT_CDS$MT)
+
+R_for_TI_WT_CDS = R_for_TI_WT_CDS %>% 
+  dplyr::arrange(desc(KD)) 
+
+factor_levels = c("All",
+                  "Length 5'UTR",
+                  "GC local",
+                  "Kozak",
+                  "GC 5'UTR")
+
+R_for_TI_WT_CDS$Feature = factor(R_for_TI_WT_CDS$Feature,
+                          levels = factor_levels)
+
+R_for_TI_WT_CDS_long = pivot_longer(data = R_for_TI_WT_CDS,
+                           cols = c("KD", "MT"),
+                           names_to = c("condition"))
+
+R_for_TI_WT_CDS_plot = ggplot(data = R_for_TI_WT_CDS_long,
+                             mapping = aes(x = Feature,
+                                           y = value,
+                                           fill = condition)) +
+  geom_bar(
+    stat = "identity",
+    position = position_dodge2(padding = 0.3),
+    width = 0.5,
+    linewidth = 0.3,
+    color = "black"
+  )+
+  scale_fill_manual(values = c("MT" = "white",
+                               "KD" = "grey"),
+                    name   = "Condition",
+                    labels = c("MT" = "Mutant", "KD" = "Knockdown"))+
+  labs(title = str_wrap("R For Each Feature Predicting WT TI For Main Translon AUG Start Codons", width = 40),
+       x = "Feature",
+       y = "Observed vs Predicted Correlation (R)")+
+  scale_y_continuous(expand = expansion(mult = c(0.05, 0.05))) +
+  geom_hline(yintercept = 0, linewidth = 0.3, color = "black") + 
+  theme_bw(base_size = 7, base_family = "Helvetica") +
+  theme(
+    panel.grid = element_blank(), 
+    panel.border = element_rect(color = "black", fill = NA, linewidth = 0.4),
+    plot.title = element_text(size = 11),
+    axis.text.y = element_text(size = 8) ,                      
+    axis.text.x = element_text(size = 8, angle = 45, hjust = 1),
+    axis.title = element_text(size = 8),             
+    legend.title = element_text(size = 7),
+    legend.text = element_text(size = 7)
+  )
+
+
+R_for_TI_WT_CDS_plot
+
+ggsave("R_for_TI_WT_CDS_plot.tiff", 
+       R_for_TI_WT_CDS_plot,
+       width = 120, 
+       height = 80, 
+       units = "mm",
+       dpi = 600, 
+       compression = "lzw")
+
+```
+
+
+#R for TI WT using all starts
+
+```{r}
+R_for_TI_WT_allStarts = read.csv("./R_for_TI_WT_all_starts_NEWAVGS.csv")
+
+colnames(R_for_TI_WT_allStarts) = c("Feature", "KD", "MT")
+R_for_TI_WT_allStarts$KD = as.numeric(R_for_TI_WT_allStarts$KD)
+R_for_TI_WT_allStarts$MT = as.numeric(R_for_TI_WT_allStarts$MT)
+
+R_for_TI_WT_allStarts = R_for_TI_WT_allStarts %>% 
+  dplyr::arrange(desc(KD)) %>% 
+  filter(Feature != "Start codon type")
+
+factor_levels = R_for_TI_WT_allStarts$Feature
+
+R_for_TI_WT_allStarts$Feature = factor(R_for_TI_WT_allStarts$Feature,
+                          levels = factor_levels)
+
+R_for_TI_WT_allStarts_long = pivot_longer(data = R_for_TI_WT_allStarts,
+                           cols = c("KD", "MT"),
+                           names_to = c("condition"))
+
+R_for_TI_WT_allStarts_plot = ggplot(data = R_for_TI_WT_allStarts_long,
+                             mapping = aes(x = Feature,
+                                           y = value,
+                                           fill = condition)) +
+  geom_bar(
+    stat = "identity",
+    position = position_dodge2(padding = 0.3),
+    width = 0.5,
+    linewidth = 0.3,
+    color = "black"
+  )+
+  scale_fill_manual(values = c("MT" = "white",
+                               "KD" = "grey"),
+                    name   = "Condition",
+                    labels = c("MT" = "Mutant", "KD" = "Knockdown"))+
+  labs(title = "R For Each Feature Predicting WT TI For All Start Codons",
+       x = "Feature",
+       y = "Observed vs Predicted Correlation (R)")+
+  scale_y_continuous(expand = expansion(mult = c(0, 0.05))) +
+  theme_bw(base_size = 7, base_family = "Helvetica") +
+  theme(
+    panel.grid = element_blank(), 
+    panel.border = element_rect(color = "black", fill = NA, linewidth = 0.4),
+    plot.title = element_text(size = 11),
+    axis.text.y = element_text(size = 8) ,                      
+    axis.text.x = element_text(size = 8, angle = 45, hjust = 1),
+    axis.title = element_text(size = 8),             
+    legend.title = element_text(size = 7),
+    legend.text = element_text(size = 7)
+  )
+
+
+R_for_TI_WT_allStarts_plot
+
+ggsave("R_for_TI_WT_allStarts_plot_v2.tiff", 
+       R_for_TI_WT_allStarts_plot,
+       width = 120, 
+       height = 80, 
+       units = "mm",
+       dpi = 600, 
+       compression = "lzw")
+
+```
+
+
+#scatter plot i vs fc MT
+
+
+```{r}
+MT_dwnsm_filtered_for_candidates_seq_WT_avgs= read.csv("./MT_dwnsm_filtered_for_candidates_seq_WT_avgs.csv")
+
+max(MT_dwnsm_filtered_for_candidates_seq_WT_avgs$log2_FC_MT_WTavg13_rnaCorr)
+min(MT_dwnsm_filtered_for_candidates_seq_WT_avgs$log2_FC_MT_WTavg13_rnaCorr)
+
+library(ggplot2)
+i_VS_i_MT_i_WT_avg = ggplot(data = MT_dwnsm_filtered_for_candidates_seq_WT_avgs, 
+                        mapping = aes(x = log2_rna_corr_WT2,
+                                      y = log2_FC_MT_WTavg13_rnaCorr)) +
+  geom_hline(yintercept = 0, linewidth = 0.25, color = "grey70") +    
+  geom_vline(xintercept = 0, linewidth = 0.25, color = "grey70") +
+  geom_point(shape = 21, fill = "white", color = "black", stroke = 0.2, size = 1)+
+  labs(title = str_wrap("Fold Change in Translation Initiation Correlated with \nWild-Type Translation Initiation in mutant", width = 40),
+       x = "Wild-Type Translation Initiation (log base 2)",
+       y = "Fold Change in Translation Initiation (log base 2)")+
+  theme_bw(base_size = 7, base_family = "Helvetica") +
+  theme(
+    panel.grid = element_blank(), 
+    panel.border = element_rect(color = "black", fill = NA, linewidth = 0.4),
+    plot.title = element_text(size = 11),
+    axis.text.y = element_text(size = 8) ,                      
+    axis.text.x = element_text(size = 8, angle = 45, hjust = 1),
+    axis.title = element_text(size = 8),             
+    legend.title = element_text(size = 7),
+    legend.text = element_text(size = 7)
+  )+
+  scale_y_continuous(limits = c(-6, 7.5))
+i_VS_i_MT_i_WT_avg
+
+corr_MT = cor(MT_dwnsm_filtered_for_candidates_seq_WT_avgs$log2_FC_MT_WTavg13_rnaCorr,
+                     MT_dwnsm_filtered_for_candidates_seq_WT_avgs$log2_rna_corr_WT2, 
+                     method = "pearson")
+
+ggsave(filename = "i_VS_i_MT_i_WT_NEWAVG.tiff",
+       i_VS_i_MT_i_WT_avg,
+       width = 89, height = 80, units = "mm",
+       dpi = 600,
+       compression = "lzw")
+
+
+
+```
+
+
+#scatter plot i vs fc KD
+
+```{r}
+KD_dwnsm_filtered_for_candidates_seq_WT_avgs = read.csv("./KD_dwnsm_filtered_for_candidates_seq_WT_avgs.csv")
+
+
+max(KD_dwnsm_filtered_for_candidates_seq_WT_avgs$log2_FC_KD_WTavg1_rnaCorr)
+min(KD_dwnsm_filtered_for_candidates_seq_WT_avgs$log2_FC_KD_WTavg1_rnaCorr)
+
+library(ggplot2)
+i_VS_i_KD_i_WT_avg = ggplot(data = KD_dwnsm_filtered_for_candidates_seq_WT_avgs, 
+                        mapping = aes(x = log2_rna_corr_WT_avg2,
+                                      y = log2_FC_KD_WTavg1_rnaCorr)) +
+  geom_hline(yintercept = 0, linewidth = 0.25, color = "grey70") +    
+  geom_vline(xintercept = 0, linewidth = 0.25, color = "grey70") +
+  geom_point(shape = 21, fill = "white", color = "black", stroke = 0.2, size = 1)+
+  labs(title = str_wrap("Fold Change in Translation Initiation Correlated with \nWild-Type Translation Initiation in Knockdown", width = 40),
+       x = "Wild-Type Translation Initiation (log base 2)",
+       y = "Fold Change in Translation Initiation (log base 2)")+
+  theme_bw(base_size = 7, base_family = "Helvetica") +
+  theme(
+    panel.grid = element_blank(), 
+    panel.border = element_rect(color = "black", fill = NA, linewidth = 0.4),
+    plot.title = element_text(size = 11),
+    axis.text.y = element_text(size = 8) ,                      
+    axis.text.x = element_text(size = 8, angle = 45, hjust = 1),
+    axis.title = element_text(size = 8),             
+    legend.title = element_text(size = 7),
+    legend.text = element_text(size = 7)
+  )+
+  scale_y_continuous(limits = c(-6, 7.5))
+i_VS_i_KD_i_WT_avg
+
+corr_KD = cor(KD_dwnsm_filtered_for_candidates_seq_WT_avgs$log2_FC_KD_WTavg1_rnaCorr,
+                     KD_dwnsm_filtered_for_candidates_seq_WT_avgs$log2_rna_corr_WT_avg2, 
+                     method = "pearson")
+
+ggsave(filename = "i_VS_i_KD_i_WT_NEWAVG.tiff",
+       i_VS_i_KD_i_WT_avg,
+       width = 89, height = 80, units = "mm",
+       dpi = 600,
+       compression = "lzw")
+
+```
+
+
+#bins with median MT
+
+
+```{r}
+MT_dwnsm_filtered_for_candidates_seq = read.csv("./MT_dwnsm_filtered_for_candidates_seq_WT_avgs.csv")
+
+groups = seq(from = 1, to = nrow(MT_dwnsm_filtered_for_candidates_seq), by = nrow(MT_dwnsm_filtered_for_candidates_seq)/19)
+starts = groups[1:18]
+ends = groups[2:19]
+bin = 1:18
+bins_df = data.frame(cbind(starts, ends, bin))
+
+dwnsm_filtered_bins = MT_dwnsm_filtered_for_candidates_seq
+i_vs_fc_bins = dwnsm_filtered_bins %>% 
+  select(GeneID, start_ID, log2_rna_corr_WT2, log2_FC_MT_WTavg13_rnaCorr ) %>% 
+  arrange(log2_rna_corr_WT2)
+index = 1:nrow(i_vs_fc_bins)
+i_vs_fc_bins = cbind(i_vs_fc_bins, index)
+i_vs_fc_bins = inner_join(x = i_vs_fc_bins,
+                          y = bins_df,
+                          by = join_by(index >= starts, index < ends))
+
+i_vs_fc_bins = i_vs_fc_bins %>%
+  group_by(bin) %>%
+  summarise(median_WT_initiation = median(log2_rna_corr_WT2),
+            median_fc = median(log2_FC_MT_WTavg13_rnaCorr),
+            WT_initiation_q1 = quantile(log2_rna_corr_WT2, 0.25, na.rm = TRUE),
+            WT_initiation_q3 = quantile(log2_rna_corr_WT2, 0.75, na.rm = TRUE),
+            corrected_init_log2fc_v2_q1 = quantile(log2_FC_MT_WTavg13_rnaCorr, 0.25, na.rm = TRUE),
+            corrected_init_log2fc_v2_q3 = quantile(log2_FC_MT_WTavg13_rnaCorr, 0.75, na.rm = TRUE))
+
+
+med_WTi_vs_fc = ggplot(data = i_vs_fc_bins,
+                       mapping = aes(x = median_WT_initiation,
+                                     y = median_fc)) +
+  geom_hline(yintercept = 0, linewidth = 0.25, color = "grey70") +    
+  geom_vline(xintercept = 0, linewidth = 0.25, color = "grey70") +
+  geom_point(shape = 21, fill = "white", color = "black", stroke = 0.2, size = 1)+
+  labs(title = str_wrap("Interquartile Ranges of Translation Initiation Fold Changes and Wild-Type Translation Initiation in Mutant", width = 40),
+       x = "Wild-Type Translation Initiation (log base 2)",
+       y = "Fold Change in Translation Initiation (log base 2)")+
+  geom_errorbarh(aes(xmin = WT_initiation_q1, xmax = WT_initiation_q3),
+                 height = 0.1) +
+  geom_errorbar(aes(ymin = corrected_init_log2fc_v2_q1, ymax = corrected_init_log2fc_v2_q3),
+                width = 0.1)+
+  theme_bw(base_size = 7, base_family = "Helvetica") +
+  theme(
+    panel.grid = element_blank(), 
+    panel.border = element_rect(color = "black", fill = NA, linewidth = 0.4),
+    plot.title = element_text(size = 11),
+    axis.text.y = element_text(size = 8) ,                      
+    axis.text.x = element_text(size = 8, angle = 45, hjust = 1),
+    axis.title = element_text(size = 8),             
+    legend.title = element_text(size = 7),
+    legend.text = element_text(size = 7)
+  )+ 
+  coord_cartesian(ylim = c(-1.5, 1.5))
+  
+
+med_WTi_vs_fc
+
+
+ggsave(filename = "IQ_WTi_vs_fc_MT_v2.tiff",
+       med_WTi_vs_fc,
+       width = 89, height = 80, units = "mm",
+       dpi = 600,
+       compression = "lzw")
+
+
+
+```
+
+#bins with median KD
+
+
+```{r}
+KD_dwnsm_filtered_for_candidates_seq = read.csv("./KD_dwnsm_filtered_for_candidates_seq_WT_avgs.csv")
+
+groups = seq(from = 1, to = nrow(KD_dwnsm_filtered_for_candidates_seq), by = nrow(KD_dwnsm_filtered_for_candidates_seq)/19)
+starts = groups[1:18]
+ends = groups[2:19]
+bin = 1:18
+bins_df = data.frame(cbind(starts, ends, bin))
+
+dwnsm_filtered_bins = KD_dwnsm_filtered_for_candidates_seq
+i_vs_fc_bins = dwnsm_filtered_bins %>% 
+  select(GeneID, start_ID, log2_rna_corr_WT_avg2, log2_FC_KD_WTavg1_rnaCorr ) %>% 
+  arrange(log2_rna_corr_WT_avg2)
+index = 1:nrow(i_vs_fc_bins)
+i_vs_fc_bins = cbind(i_vs_fc_bins, index)
+i_vs_fc_bins = inner_join(x = i_vs_fc_bins,
+                          y = bins_df,
+                          by = join_by(index >= starts, index < ends))
+
+i_vs_fc_bins = i_vs_fc_bins %>%
+  group_by(bin) %>%
+  summarise(median_WT_initiation = median(log2_rna_corr_WT_avg2),
+            median_fc = median(log2_FC_KD_WTavg1_rnaCorr),
+            WT_initiation_q1 = quantile(log2_rna_corr_WT_avg2, 0.25, na.rm = TRUE),
+            WT_initiation_q3 = quantile(log2_rna_corr_WT_avg2, 0.75, na.rm = TRUE),
+            corrected_init_log2fc_v2_q1 = quantile(log2_FC_KD_WTavg1_rnaCorr, 0.25, na.rm = TRUE),
+            corrected_init_log2fc_v2_q3 = quantile(log2_FC_KD_WTavg1_rnaCorr, 0.75, na.rm = TRUE))
+
+
+med_WTi_vs_fc = ggplot(data = i_vs_fc_bins,
+                       mapping = aes(x = median_WT_initiation,
+                                     y = median_fc)) +
+  geom_hline(yintercept = 0, linewidth = 0.25, color = "grey70") +    
+  geom_vline(xintercept = 0, linewidth = 0.25, color = "grey70") +
+  geom_point(shape = 21, fill = "white", color = "black", stroke = 0.2, size = 1)+
+  labs(title = str_wrap("Interquartile Ranges of Translation Initiation Fold Changes and Wild-Type Translation Initiation In Knockdown", width = 40),
+       x = "Wild-Type Translation Initiation (log base 2)",
+       y = "Fold Change in Translation Initiation (log base 2)")+
+  geom_errorbarh(aes(xmin = WT_initiation_q1, xmax = WT_initiation_q3),
+                 height = 0.1) +
+  geom_errorbar(aes(ymin = corrected_init_log2fc_v2_q1, ymax = corrected_init_log2fc_v2_q3),
+                width = 0.1)+
+  theme_bw(base_size = 7, base_family = "Helvetica") +
+  theme(
+    panel.grid = element_blank(), 
+    panel.border = element_rect(color = "black", fill = NA, linewidth = 0.4),
+    plot.title = element_text(size = 11),
+    axis.text.y = element_text(size = 8) ,                      
+    axis.text.x = element_text(size = 8, angle = 45, hjust = 1),
+    axis.title = element_text(size = 8),             
+    legend.title = element_text(size = 7),
+    legend.text = element_text(size = 7)
+  )+ 
+  coord_cartesian(ylim = c(-1.5, 1.5))
+  
+
+med_WTi_vs_fc
+
+
+ggsave(filename = "IQ_WTi_vs_fc_KD_v2.tiff",
+       med_WTi_vs_fc,
+       width = 89, height = 80, units = "mm",
+       dpi = 600,
+       compression = "lzw")
+```
+
+
+
+#box plots MT
+
+```{r}
+MT_dwnsm_filtered_for_candidates_seq_WT_avgs= read.csv("./MT_dwnsm_filtered_for_candidates_seq_WT_avgs.csv")
+
+fc_df_for_scatter = MT_dwnsm_filtered_for_candidates_seq_WT_avgs %>%
+  dplyr::select(start_type,
+                log2_rna_corr_WT2,
+                log2_FC_MT_WTavg13_rnaCorr)
+
+colnames(fc_df_for_scatter)[2:3] = c("WT", "MT")
+
+
+fc_df_for_scatter = fc_df_for_scatter %>%
+  pivot_longer(cols = c(WT, MT),
+               names_to = "condition",
+               values_to = "initiation")
+
+fc_df_for_scatter$start_type = gsub("CDS_AUG", "CDS AUG",
+                                    fc_df_for_scatter$start_type)
+
+fc_df_for_scatter$start_type = factor(fc_df_for_scatter$start_type,
+                                       levels = c("CDS AUG",
+                                                  "AUG",
+                                                  "CUG",
+                                                  "AUU",
+                                                  "GUG",
+                                                  "ACG",
+                                                  "UUG",
+                                                  "AUC",
+                                                  "AUA",
+                                                  "AAG",
+                                                  "AGG"))
+
+fc_df_for_scatter$condition = factor(fc_df_for_scatter$condition,
+                                     levels = c("WT", "MT"))
+
+occupancy_scatter2 = ggplot(
+  data = fc_df_for_scatter,
+  mapping = aes(x = start_type,
+                y = initiation,
+                fill = condition))+
+  geom_hline(yintercept = 0, linewidth = 0.25, color = "grey70") +
+  geom_boxplot(
+    outlier.shape = NA,
+    width = 0.5,
+    position = position_dodge(width = 0.6),
+    linewidth = 0.3,
+    color = "black" ) +
+  scale_fill_manual(
+    values = c("WT" = "white", "MT" = "grey65"),  
+    name   = "Condition") +
+  labs(
+    x = "Start codon type",
+    y = expression("Translation initiation ("*log[2]*" (MT/WT))")) +
+  scale_y_continuous(expand = expansion(mult = c(0.05, 0.05))) +
+  theme_bw(base_size = 7) +
+  theme(
+    panel.grid    = element_blank(),
+    panel.border  = element_rect(color = "black", fill = NA, linewidth = 0.4),
+    axis.text     = element_text(size = 6, color = "black"),
+    axis.text.x   = element_text(angle = 45, hjust = 1),
+    axis.title    = element_text(size = 7),
+    axis.ticks    = element_line(linewidth = 0.3, color = "black"),
+    legend.title  = element_text(size = 7),
+    legend.text   = element_text(size = 6),
+    legend.key.size = unit(3, "mm"),
+    plot.title    = element_blank())+
+  coord_cartesian(ylim = c(-5, 6))
+
+occupancy_scatter2
+
+
+ggsave(filename = "WT_MT_occupancy_boxplot_grey_v2.tiff",
+       occupancy_scatter2,
+       width = 89, height = 80, units = "mm",
+       dpi = 600,
+       compression = "lzw")
+
+
+
+```
+
+
+
+
+#box plots KD
+
+```{r}
+KD_dwnsm_filtered_for_candidates_seq = read.csv("./KD_dwnsm_filtered_for_candidates_seq_WT_avgs.csv")
+
+fc_df_for_scatter = KD_dwnsm_filtered_for_candidates_seq %>%
+  dplyr::select(start_type,
+                log2_rna_corr_WT_avg2,
+                log2_FC_KD_WTavg1_rnaCorr )
+
+colnames(fc_df_for_scatter)[2:3] = c("WT", "KD")
+
+
+fc_df_for_scatter = fc_df_for_scatter %>%
+  pivot_longer(cols = c(WT, KD),
+               names_to = "condition",
+               values_to = "initiation")
+
+fc_df_for_scatter$start_type = gsub("CDS_AUG", "CDS AUG",
+                                    fc_df_for_scatter$start_type)
+
+fc_df_for_scatter$start_type = factor(fc_df_for_scatter$start_type,
+                                       levels = c("CDS AUG",
+                                                  "AUG",
+                                                  "CUG",
+                                                  "AUU",
+                                                  "GUG",
+                                                  "ACG",
+                                                  "UUG",
+                                                  "AUC",
+                                                  "AUA",
+                                                  "AAG",
+                                                  "AGG"))
+
+fc_df_for_scatter$condition = factor(fc_df_for_scatter$condition,
+                                     levels = c("WT", "KD"))
+
+occupancy_scatter2 = ggplot(
+  data = fc_df_for_scatter,
+  mapping = aes(x = start_type,
+                y = initiation,
+                fill = condition))+
+  geom_hline(yintercept = 0, linewidth = 0.25, color = "grey70") +
+  geom_boxplot(
+    outlier.shape = NA,
+    width = 0.5,
+    position = position_dodge(width = 0.6),
+    linewidth = 0.3,
+    color = "black" ) +
+  scale_fill_manual(
+    values = c("WT" = "white", "KD" = "grey65"),  
+    name   = "Condition") +
+  labs(
+    x = "Start codon type",
+    y = expression("Translation initiation ("*log[2]*" (KD/WT))")) +
+  scale_y_continuous(expand = expansion(mult = c(0.05, 0.05))) +
+  theme_bw(base_size = 7) +
+  theme(
+    panel.grid    = element_blank(),
+    panel.border  = element_rect(color = "black", fill = NA, linewidth = 0.4),
+    axis.text     = element_text(size = 6, color = "black"),
+    axis.text.x   = element_text(angle = 45, hjust = 1),
+    axis.title    = element_text(size = 7),
+    axis.ticks    = element_line(linewidth = 0.3, color = "black"),
+    legend.title  = element_text(size = 7),
+    legend.text   = element_text(size = 6),
+    legend.key.size = unit(3, "mm"),
+    plot.title    = element_blank())+
+  coord_cartesian(ylim = c(-5, 6))
+
+occupancy_scatter2
+
+
+ggsave(filename = "WT_KD_occupancy_boxplot_grey_v2.tiff",
+       occupancy_scatter2,
+       width = 89, height = 80, units = "mm",
+       dpi = 600,
+       compression = "lzw")
+
+
+
+```
+
+
+
+#GSEA by FC
+
+```{r}
+NES_from_FC = read.csv("./GSEA_NES_mito_by_FC.csv")
+
+
+NES_from_FC = NES_from_FC %>% 
+  dplyr::arrange(MT)
+
+factor_levels = NES_from_FC$Feature
+
+NES_from_FC$Feature = factor(NES_from_FC$Feature,
+                          levels = factor_levels)
+
+NES_from_FC_plot = ggplot(data = NES_from_FC,
+                             mapping = aes(x = Feature,
+                                           y = MT)) +
+  geom_bar(
+    stat = "identity",
+    position = position_dodge2(padding = 0.3),
+    width = 0.5,
+    linewidth = 0.3,
+    color = "black",
+    fill = "grey"
+  )+
+  labs(title = "Functional Enrichment By Translation Efficiency Fold Change",
+       x = "Normalized Enrichment Score",
+       y = "Cellular Component")+
+  scale_y_continuous(expand = expansion(mult = c(0.05, 0))) +
+  theme_bw(base_size = 7, base_family = "Helvetica") +
+  theme(
+    panel.grid = element_blank(), 
+    panel.border = element_rect(color = "black", fill = NA, linewidth = 0.4),
+    plot.title = element_text(size = 11),
+    axis.text.y = element_text(size = 8) ,                      
+    axis.text.x = element_text(size = 8, angle = 45, hjust = 1, vjust = 1),
+    axis.title = element_text(size = 8),             
+    legend.title = element_text(size = 7),
+    legend.text = element_text(size = 7)
+  )+
+  scale_x_discrete(labels = function(x) str_wrap(x, width = 8))
+
+
+NES_from_FC_plot
+
+ggsave("NES_from_FC_plot.tiff", 
+       NES_from_FC_plot,
+       width = 120, 
+       height = 80, 
+       units = "mm",
+       dpi = 600, 
+       compression = "lzw")
+
+```
+
+
+#GSEA by 5'UTR
+
+```{r}
+#5'utr lengths are all positive, so negative NES means they are short utrs, positive NES means they are long utrs clustering together
+
+NES_GSEA = read.csv("./NES_GSEA_WT_TI_NEWAVGS.csv",
+                    sep = ",",
+                    header = TRUE)
+
+NES_GSEA_5UTR = NES_GSEA %>% 
+  filter(rank.by == "log 5'UTR length") %>% 
+  filter(select == 1) %>% 
+  dplyr::select(dataset, description, NES)
+
+order = NES_GSEA_5UTR %>% 
+  filter(dataset == "KD") %>% 
+  arrange(NES) %>% 
+  pull(description)
+
+
+NES_GSEA_5UTR$description = factor(NES_GSEA_5UTR$description,
+                          levels = order)
+
+NES_from_5UTR_plot = ggplot(data = NES_GSEA_5UTR,
+                             mapping = aes(x = description,
+                                           y = NES,
+                                           fill = dataset)) +
+  geom_hline(yintercept = 0, linewidth = 0.25, color = "black") +
+  geom_bar(
+    stat = "identity",
+    position = position_dodge2(padding = 0.3),
+    width = 0.5,
+    linewidth = 0.3,
+    color = "black"
+  )+
+  scale_fill_manual(values = c("MT" = "white",
+                               "KD" = "grey"),
+                    name   = "Condition",
+                    labels = c("MT" = "Mutant", "KD" = "Knockdown"))+
+  labs(title = "Functional Enrichment By 5'UTR Length",
+       x = "Feature",
+       y = "Normalized Enrichment Score")+
+  scale_y_continuous(expand = expansion(mult = c(0.05, 0))) +
+  theme_bw(base_size = 7, base_family = "Helvetica") +
+  theme(
+    panel.grid = element_blank(),
+    panel.border = element_rect(color = "black", fill = NA, linewidth = 0.4),
+    plot.title = element_text(size = 11),
+    axis.text.y = element_text(size = 8),
+    axis.text.x = element_text(size = 8, angle = 45, hjust = 1, vjust = 1),
+    axis.title = element_text(size = 8),
+    legend.title = element_text(size = 7),
+    legend.text = element_text(size = 7)
+  )+
+  scale_x_discrete(labels = function(x) str_wrap(x, width = 20))
+
+NES_from_5UTR_plot
+
+
+
+ggsave("NES_from_5UTR_plot_v2.tiff",
+       NES_from_5UTR_plot,
+       width = 120,
+       height = 80,
+       units = "mm",
+       dpi = 600,
+       compression = "lzw")
+
+```
+
+
+
+#GSEA by WT TI
+
+```{r}
+#run web gestalt using df: KD_features_for_weka_RESULT2_NEWAVG_CDS.csv and MT_features_for_weka_RESULT2_NEWAVG_CDS.csv
+
+
+NES_GSEA = read.csv("./NES_GSEA_WT_TI_NEWAVGS.csv",
+                    sep = ",",
+                    header = TRUE)
+
+NES_GSEA_WTTI = NES_GSEA %>% 
+  filter(rank.by == "WT TI") %>% 
+  filter(select == 1) %>% 
+  dplyr::select(dataset, description, NES)
+
+order = NES_GSEA_WTTI %>% 
+  filter(dataset == "KD") %>% 
+  arrange(desc(NES)) %>% 
+  pull(description)
+
+
+NES_GSEA_WTTI$description = factor(NES_GSEA_WTTI$description,
+                          levels = order)
+
+NES_from_WT_TI_plot = ggplot(data = NES_GSEA_WTTI,
+                             mapping = aes(x = description,
+                                           y = NES,
+                                           fill = dataset)) +
+  geom_bar(
+    stat = "identity",
+    position = position_dodge2(padding = 0.3, preserve = "single"),
+    width = 0.5,
+    linewidth = 0.3,
+    color = "black"
+  )+
+  scale_fill_manual(values = c("MT" = "white",
+                               "KD" = "grey"),
+                    name   = "Condition",
+                    labels = c("MT" = "Mutant", "KD" = "Knockdown"))+
+  labs(title = "Functional Enrichment By Translation Initiation in Wild-type",
+       x = "Feature",
+       y = "Normalized Enrichment Score")+
+  scale_y_continuous(expand = expansion(mult = c(0, 0.05))) +
+  theme_bw(base_size = 7, base_family = "Helvetica") +
+  theme(
+    panel.grid = element_blank(),
+    panel.border = element_rect(color = "black", fill = NA, linewidth = 0.4),
+    plot.title = element_text(size = 11),
+    axis.text.y = element_text(size = 8),
+    axis.text.x = element_text(size = 8, angle = 45, hjust = 1, vjust = 1),
+    axis.title = element_text(size = 8),
+    legend.title = element_text(size = 7),
+    legend.text = element_text(size = 7)
+  )+
+  scale_x_discrete(labels = function(x) str_wrap(x, width = 8))
+
+NES_from_WT_TI_plot
+
+ggsave("NES_from_WT_TI_plot_v2.tiff",
+       NES_from_WT_TI_plot,
+       width = 120,
+       height = 80,
+       units = "mm",
+       dpi = 600,
+       compression = "lzw")
+
+```
+
+
+#MITO GENES
+
+
+take data from ly et. al 2025 mol cell
+- they have types of annotated isoforms (eg extended n term) 
+- check their annotation, 
+see if those genes gp down in te (join to TE table)
+- check if they have an isoform that is longer
+- and in my data i see the corresponding start goes up.
+
+
+```{r}
+down_TE_with_alt_N_iso_SH = read.csv("./down_TE_with_alt_N_iso.csv")
+colnames(down_TE_with_alt_N_iso_SH)[2] = "GeneID"
+
+
+MT_dwnsm_filtered_for_candidates_seq = read.csv("./MT_dwnsm_filtered_for_candidates_seq_lm_RNA_corr_RESULT2.csv")
+
+MT_TI_FC = MT_dwnsm_filtered_for_candidates_seq %>% 
+  dplyr::select(GeneID, 
+                GeneName.x,
+                start_ID,
+                corrected_init_log2fc_v2, 
+                log2_WT_initiation_corrected_v2, 
+                log2_MT_initiation_corrected_v2, 
+                start_type,
+                rel_pos,
+                frame)
+
+
+down_TE_diff_localiz = down_TE_with_alt_N_iso_SH %>% 
+  filter(Differential.localization.gene == "Yes")
+
+
+down_TE_alt_N_TI = inner_join(x = MT_TI_FC,
+                              y = down_TE_diff_localiz,
+                              by = "GeneID")
+
+write.csv(MT_TI_FC, "MT_TI_FC.csv", row.names = FALSE)
+
+```
+
+
+#scale and rna correct elongation
+
+#MT
+note: elongation wasnt scaled for MT or KD before. need to:
+- apply scaling factor to per position averagesd
+- average the reads
+- apply RNA correction
+- plot correlation
+
+
+```{r}
+dwnsm_filtered_for_plots1_MT = read.csv("./dwnsm_filtered_for_plots1_mutant.csv",
+                                     sep = ",",
+                                     header = TRUE)
+
+# MT_dwnsm_filtered_for_candidates_seq = read.csv("./MT_dwnsm_filtered_for_candidates_seq_lm_RNA_corr_RESULT2.csv")
+
+tpm_all_means = read.csv("tpm_all_means_MT.csv")
+
+#get genes from result 1 (with elongation filters) with RNA TPM
+#by joining to lm_corr_result12
+
+dwnsm_filtered_for_plots1_MT_lm_corr_RESULT1 = inner_join(x = dwnsm_filtered_for_plots1_MT,
+                                                         y = tpm_all_means,
+                                                         by = "GeneID")
+
+# -apply scaling factor 
+mut_elongation_cols = c("X.9_mut", "X.8_mut", "X.7_mut", "X.6_mut", "X.5_mut", "X.4_mut")
+
+
+#only MT is scaled
+dwnsm_filtered_for_plots1_MT_lm_corr_RESULT1[mut_elongation_cols] = dwnsm_filtered_for_plots1_MT_lm_corr_RESULT1[mut_elongation_cols] * 0.84
+# - average the reads
+#used this to avg the reads: round(sum(avg_read, na.rm = TRUE)/6, 9)) line 528 in dwnsm analysis, but this is in long form
+#apply this, then do rna correction
+dwnsm_filtered_for_plots1_MT_lm_corr_RESULT1$scaled_avg_elongat = round(rowSums(dwnsm_filtered_for_plots1_MT_lm_corr_RESULT1[mut_elongation_cols])/6, 9)
+dwnsm_filtered_for_plots1_MT_lm_corr_RESULT1$log_scaled_avg_elongat = log2(as.numeric(dwnsm_filtered_for_plots1_MT_lm_corr_RESULT1$scaled_avg_elongat))
+
+
+#checks for NA etc from the result1 starts:
+foo = dwnsm_filtered_for_plots1_MT_lm_corr_RESULT1 %>% 
+  select("X.9_mut", "X.8_mut", "X.7_mut", "X.6_mut", "X.5_mut", "X.4_mut", "scaled_avg_elongat")
+for(i in 1:nrow(dwnsm_filtered_for_plots1_MT_lm_corr_RESULT1)){
+  if(is.na(dwnsm_filtered_for_plots1_MT_lm_corr_RESULT1$log_scaled_avg_elongat[i]) == TRUE){
+    print(i)
+  }
+}
+
+#check for NA from the RNA file
+for(i in 1:nrow(dwnsm_filtered_for_plots1_MT_lm_corr_RESULT1)){
+  if(is.na(dwnsm_filtered_for_plots1_MT_lm_corr_RESULT1$log2_WT_mean_tpm[i]) == TRUE){
+    print(i)
+  }
+}
+
+
+#regress against rna
+
+#WT elongation
+lm_wt_e = lm(log2_WT_elongation ~ log2_WT_mean_tpm, 
+             data = dwnsm_filtered_for_plots1_MT_lm_corr_RESULT1)
+
+dwnsm_filtered_for_plots1_MT_lm_corr_RESULT1$log2_WT_elongation_corrected_v2 = residuals(lm_wt_e)
+
+
+#MT elongation
+lm_wt_e = lm(log_scaled_avg_elongat ~ log2_MT_mean_tpm, 
+             data = dwnsm_filtered_for_plots1_MT_lm_corr_RESULT1)
+
+dwnsm_filtered_for_plots1_MT_lm_corr_RESULT1$log2_MT_elongation_corrected_v2 = residuals(lm_wt_e)
+
+
+#add in RNA corrected initiation to this df:
+#this is result1 in this chunk, result 1 has some starts that result 2 doesnt, so cant just left join adn get the result 1 info from result 2 tables
+
+MT_dwnsm_filtered_for_candidates_initiation = read.csv("MT_dwnsm_filtered_for_candidates.csv")
+
+#FC
+lm_fc_i = lm(corrected_init_log2fc_manual_avg ~ RNA_log2fc, 
+             data = MT_dwnsm_filtered_for_candidates_initiation)
+
+MT_dwnsm_filtered_for_candidates_initiation$corrected_init_log2fc_v2 = residuals(lm_fc_i)
+
+#WT
+lm_wt = lm(log2_WT_initiation ~ log2_WT_mean_tpm, 
+             data = MT_dwnsm_filtered_for_candidates_initiation)
+
+MT_dwnsm_filtered_for_candidates_initiation$log2_WT_initiation_corrected_v2 = residuals(lm_wt)
+
+
+
+#MT
+lm_mt = lm(log2_mut_initiation ~ log2_MT_mean_tpm, 
+             data = MT_dwnsm_filtered_for_candidates_initiation)
+
+MT_dwnsm_filtered_for_candidates_initiation$log2_MT_initiation_corrected_v2 = residuals(lm_mt)
+
+
+
+#result1_starts
+result1_starts = MT_dwnsm_filtered_for_candidates_initiation %>% 
+  dplyr::select(GeneID,
+                TranscriptID,
+                start_ID,
+                corrected_init_log2fc_v2,
+                log2_WT_initiation_corrected_v2,
+                log2_MT_initiation_corrected_v2)
+
+MT_dwnsm_filtered_for_candidates_lm_RNA_corr_RESULT1 = inner_join(x = dwnsm_filtered_for_plots1_MT_lm_corr_RESULT1,
+                                                      y = result1_starts,
+                                                      by = c("GeneID", 
+                                                             "TranscriptID",
+                                                             "start_ID"))
+
+write.csv(MT_dwnsm_filtered_for_candidates_lm_RNA_corr_RESULT1,
+          "./MT_dwnsm_filtered_for_candidates_lm_RNA_corr_RESULT1.csv",
+          row.names = FALSE)
+```
+
+
+#RNA corrected elongation:
+#i vs e WT in MT
+
+
+```{r}
+#result 2 not used here, this has strincter filtering
+#need the start codon initiation from result 1 but RNA corrected
+#need the RNA corrected elognation: dwnsm_filtered_for_plots1_MT_lm_corr_RESULT1
+
+
+MT_dwnsm_filtered_for_candidates_lm_RNA_corr_RESULT1 = read.csv("MT_dwnsm_filtered_for_candidates_lm_RNA_corr_RESULT1.csv")
+
+
+mut_i_vs_e = ggplot(data = MT_dwnsm_filtered_for_candidates_lm_RNA_corr_RESULT1, 
+                    mapping = aes(x = log2_WT_initiation_corrected_v2,
+                                  y = log2_WT_elongation_corrected_v2)) +
+  geom_hline(yintercept = 0, linewidth = 0.25, color = "grey70") +    
+  geom_vline(xintercept = 0, linewidth = 0.25, color = "grey70") +
+  geom_point(shape = 21, fill = "white", color = "black", stroke = 0.2, size = 1)+
+  labs(title = str_wrap("Fold Change in Translation Initiation with Fold Change in Downstream Occupancy in Wild-type from Mutant dataset",width = 50),
+       x = "Translaiton Initiation in Wild-type",
+       y = "Downstream Occupancy Wild-type")+
+  theme_bw(base_size = 7, base_family = "Helvetica") +
+  theme(
+    panel.grid = element_blank(), 
+    panel.border = element_rect(color = "black", fill = NA, linewidth = 0.4),
+    plot.title = element_text(size = 11),
+    axis.text.y = element_text(size = 8) ,                      
+    axis.text.x = element_text(size = 8, angle = 45, hjust = 1),
+    axis.title = element_text(size = 8),             
+    legend.title = element_text(size = 7),
+    legend.text = element_text(size = 7)
+  )
+
+mut_i_vs_e
+cor_r_WT_in_MT = cor(MT_dwnsm_filtered_for_candidates_lm_RNA_corr_RESULT1$log2_WT_initiation_corrected_v2,
+                     MT_dwnsm_filtered_for_candidates_lm_RNA_corr_RESULT1$log2_WT_elongation_corrected_v2, 
+                     method = "pearson")
+
+
+ggsave("RNA_corr_init_vs_RNA_corr_elong_WT_in_MT.tiff", 
+       mut_i_vs_e,
+       width = 120, 
+       height = 80, 
+       units = "mm",
+       dpi = 600, 
+       compression = "lzw")
+
+```
+#i vs e MT in MT
+
+```{r}
+
+MT_dwnsm_filtered_for_candidates_lm_RNA_corr_RESULT1 = read.csv("MT_dwnsm_filtered_for_candidates_lm_RNA_corr_RESULT1.csv")
+
+
+
+
+mut_i_vs_e = ggplot(data = MT_dwnsm_filtered_for_candidates_lm_RNA_corr_RESULT1, 
+                    mapping = aes(x = log2_MT_initiation_corrected_v2,
+                                  y = log2_MT_elongation_corrected_v2)) +
+  geom_hline(yintercept = 0, linewidth = 0.25, color = "grey70") +    
+  geom_vline(xintercept = 0, linewidth = 0.25, color = "grey70") +
+  geom_point(shape = 21, fill = "white", color = "black", stroke = 0.2, size = 1)+
+  labs(title = str_wrap("Fold Change in Translation Initiation with Fold Change in Downstream Occupancy in Mutant", width = 50),
+       x = "Translation Initiation in Mutant",
+       y = "Downstream Occupancy in Mutant")+
+  theme_bw(base_size = 7, base_family = "Helvetica") +
+  theme(
+    panel.grid = element_blank(), 
+    panel.border = element_rect(color = "black", fill = NA, linewidth = 0.4),
+    plot.title = element_text(size = 11),
+    axis.text.y = element_text(size = 8) ,                      
+    axis.text.x = element_text(size = 8, angle = 45, hjust = 1),
+    axis.title = element_text(size = 8),             
+    legend.title = element_text(size = 7),
+    legend.text = element_text(size = 7)
+  )
+
+mut_i_vs_e
+cor_r = cor(MT_dwnsm_filtered_for_candidates_lm_RNA_corr_RESULT1$log2_MT_initiation_corrected_v2,
+            MT_dwnsm_filtered_for_candidates_lm_RNA_corr_RESULT1$log2_MT_elongation_corrected_v2,
+            method = "pearson")
+
+
+ggsave("RNA_corr_init_vs_RNA_corr_elong_MT_in_MT.tiff", 
+       mut_i_vs_e,
+       width = 120, 
+       height = 80, 
+       units = "mm",
+       dpi = 600, 
+       compression = "lzw")
+
+```
+
+
+
+
+#KD: scale and rna correct elongation
+note: elongation wasnt scaled for MT or KD before. need to:
+- apply scaling factor to per position averagesd
+- average the reads
+- apply RNA correction
+- plot correlation
+
+
+
+to do for KD:
+1. rerun visualize dwnsm for result 1 to make the dwnsm filtered for plots again
+2. change variables to KD
+3. run graphs below
+4. update legends with correlation
+
+
+```{r}
+dwnsm_filtered_for_plots1_KD = read.csv("./dwnsm_filtered_for_plots1_KD.csv",
+                                     sep = ",",
+                                     header = TRUE)
+
+tpm_all_means = read.csv("tpm_all_means_KD.csv")
+
+#get genes from result 1 (with elongation filters) with RNA TPM
+#by joining to lm_corr_result12
+
+dwnsm_filtered_for_plots1_KD_lm_corr_RESULT1 = inner_join(x = dwnsm_filtered_for_plots1_KD,
+                                                         y = tpm_all_means,
+                                                         by = "GeneID")
+
+# -apply scaling factor , only KD is scaled not WT
+KD_elongation_cols = c("X.9_KD", "X.8_KD", "X.7_KD", "X.6_KD", "X.5_KD", "X.4_KD")
+
+dwnsm_filtered_for_plots1_KD_lm_corr_RESULT1[KD_elongation_cols] = dwnsm_filtered_for_plots1_KD_lm_corr_RESULT1[KD_elongation_cols] * 0.39
+# - average the reads
+#used this to avg the reads: round(sum(avg_read, na.rm = TRUE)/6, 9)) line 528 in dwnsm analysis, but this is in long form
+#apply this, then do rna correction
+dwnsm_filtered_for_plots1_KD_lm_corr_RESULT1$scaled_avg_elongat = round(rowSums(dwnsm_filtered_for_plots1_KD_lm_corr_RESULT1[KD_elongation_cols])/6, 9)
+dwnsm_filtered_for_plots1_KD_lm_corr_RESULT1$log_scaled_avg_elongat = log2(as.numeric(dwnsm_filtered_for_plots1_KD_lm_corr_RESULT1$scaled_avg_elongat))
+
+
+#checks for NA etc from the result1 starts:
+foo = dwnsm_filtered_for_plots1_KD_lm_corr_RESULT1 %>% 
+  select("X.9_KD", "X.8_KD", "X.7_KD", "X.6_KD", "X.5_KD", "X.4_KD", "scaled_avg_elongat")
+for(i in 1:nrow(dwnsm_filtered_for_plots1_KD_lm_corr_RESULT1)){
+  if(is.na(dwnsm_filtered_for_plots1_KD_lm_corr_RESULT1$log_scaled_avg_elongat[i]) == TRUE){
+    print(i)
+  }
+}
+
+#check for NA from the RNA file
+for(i in 1:nrow(dwnsm_filtered_for_plots1_KD_lm_corr_RESULT1)){
+  if(is.na(dwnsm_filtered_for_plots1_KD_lm_corr_RESULT1$log2_WT_mean_tpm[i]) == TRUE){
+    print(i)
+  }
+}
+
+
+#regress against rna
+
+#WT elongation
+lm_wt_e = lm(log2_WT_elongation ~ log2_WT_mean_tpm, 
+             data = dwnsm_filtered_for_plots1_KD_lm_corr_RESULT1)
+
+dwnsm_filtered_for_plots1_KD_lm_corr_RESULT1$log2_WT_elongation_corrected_v2 = residuals(lm_wt_e)
+
+
+#MT elongation
+lm_KD_e = lm(log_scaled_avg_elongat ~ log2_KD_mean_tpm, 
+             data = dwnsm_filtered_for_plots1_KD_lm_corr_RESULT1)
+
+dwnsm_filtered_for_plots1_KD_lm_corr_RESULT1$log2_KD_elongation_corrected_v2 = residuals(lm_KD_e)
+
+
+#add in RNA corrected initiation to this df:
+#this is result1 in this chunk, result 1 has some starts that result 2 doesnt, so cant just left join adn get the result 1 info from result 2 tables
+#get this by rerunning part 1 in rna corrected
+
+KD_dwnsm_filtered_for_candidates_initiation = read.csv("KD_dwnsm_filtered_for_candidates.csv")
+
+#FC
+lm_fc_i = lm(corrected_init_log2fc_manual_avg ~ RNA_log2fc, 
+             data = KD_dwnsm_filtered_for_candidates_initiation)
+
+KD_dwnsm_filtered_for_candidates_initiation$corrected_init_log2fc_v2 = residuals(lm_fc_i)
+
+#WT
+lm_wt = lm(log2_WT_initiation ~ log2_WT_mean_tpm, 
+             data = KD_dwnsm_filtered_for_candidates_initiation)
+
+KD_dwnsm_filtered_for_candidates_initiation$log2_WT_initiation_corrected_v2 = residuals(lm_wt)
+
+
+
+#MT
+lm_KD = lm(log2_KD_initiation ~ log2_KD_mean_tpm, 
+             data = KD_dwnsm_filtered_for_candidates_initiation)
+
+KD_dwnsm_filtered_for_candidates_initiation$log2_KD_initiation_corrected_v2 = residuals(lm_KD)
+
+
+
+#result1_starts
+result1_starts = KD_dwnsm_filtered_for_candidates_initiation %>% 
+  dplyr::select(GeneID,
+                TranscriptID,
+                start_ID,
+                corrected_init_log2fc_v2,
+                log2_WT_initiation_corrected_v2,
+                log2_KD_initiation_corrected_v2)
+
+KD_dwnsm_filtered_for_candidates_lm_RNA_corr_RESULT1 = inner_join(x = dwnsm_filtered_for_plots1_KD_lm_corr_RESULT1,
+                                                      y = result1_starts,
+                                                      by = c("GeneID", 
+                                                             "TranscriptID",
+                                                             "start_ID"))
+
+write.csv(KD_dwnsm_filtered_for_candidates_lm_RNA_corr_RESULT1,
+          "./KD_dwnsm_filtered_for_candidates_lm_RNA_corr_RESULT1.csv",
+          row.names = FALSE)
+```
+
+
+
+#i vs e WT in KD
+
+
+```{r}
+#result 2 not used here, this has strincter filtering
+#need the start codon initiation from result 1 but RNA corrected
+#need the RNA corrected elognation: dwnsm_filtered_for_plots1_KD_lm_corr_RESULT1
+
+
+KD_dwnsm_filtered_for_candidates_lm_RNA_corr_RESULT1 = read.csv("KD_dwnsm_filtered_for_candidates_lm_RNA_corr_RESULT1.csv")
+
+
+KD_i_vs_e = ggplot(data = KD_dwnsm_filtered_for_candidates_lm_RNA_corr_RESULT1, 
+                    mapping = aes(x = log2_WT_initiation_corrected_v2,
+                                  y = log2_WT_elongation_corrected_v2)) +
+  geom_hline(yintercept = 0, linewidth = 0.25, color = "grey70") +    
+  geom_vline(xintercept = 0, linewidth = 0.25, color = "grey70") +
+  geom_point(shape = 21, fill = "white", color = "black", stroke = 0.2, size = 1)+
+  labs(title = str_wrap("Fold Change in Translation Initiation with Fold Change in Downstream Occupancy in Wild-type from Knockdown dataset",width = 50),
+       x = "Translaiton Initiation in Wild-type",
+       y = "Downstream Occupancy in Wild-type")+
+  theme_bw(base_size = 7, base_family = "Helvetica") +
+  theme(
+    panel.grid = element_blank(), 
+    panel.border = element_rect(color = "black", fill = NA, linewidth = 0.4),
+    plot.title = element_text(size = 11),
+    axis.text.y = element_text(size = 8) ,                      
+    axis.text.x = element_text(size = 8, angle = 45, hjust = 1),
+    axis.title = element_text(size = 8),             
+    legend.title = element_text(size = 7),
+    legend.text = element_text(size = 7)
+  )
+
+KD_i_vs_e
+cor_r_WT_in_KD = cor(KD_dwnsm_filtered_for_candidates_lm_RNA_corr_RESULT1$log2_WT_initiation_corrected_v2,
+                     KD_dwnsm_filtered_for_candidates_lm_RNA_corr_RESULT1$log2_WT_elongation_corrected_v2, 
+                     method = "pearson")
+
+
+ggsave("RNA_corr_init_vs_RNA_corr_elong_WT_in_KD.tiff", 
+       KD_i_vs_e,
+       width = 120, 
+       height = 80, 
+       units = "mm",
+       dpi = 600, 
+       compression = "lzw")
+
+```
+#i vs e KD in KD
+
+```{r}
+
+KD_dwnsm_filtered_for_candidates_lm_RNA_corr_RESULT1 = read.csv("KD_dwnsm_filtered_for_candidates_lm_RNA_corr_RESULT1.csv")
+
+
+
+
+KD_i_vs_e = ggplot(data = KD_dwnsm_filtered_for_candidates_lm_RNA_corr_RESULT1, 
+                    mapping = aes(x = log2_KD_initiation_corrected_v2,
+                                  y = log2_KD_elongation_corrected_v2)) +
+  geom_hline(yintercept = 0, linewidth = 0.25, color = "grey70") +    
+  geom_vline(xintercept = 0, linewidth = 0.25, color = "grey70") +
+  geom_point(shape = 21, fill = "white", color = "black", stroke = 0.2, size = 1)+
+  labs(title = str_wrap("Fold Change in Translation Initiation with Fold Change in Downstream Occupancy in Knockdown", width = 50),
+       x = "Translation Initiation in Knockdown",
+       y = "Downstream Occupancy in Knockdown")+
+  theme_bw(base_size = 7, base_family = "Helvetica") +
+  theme(
+    panel.grid = element_blank(), 
+    panel.border = element_rect(color = "black", fill = NA, linewidth = 0.4),
+    plot.title = element_text(size = 11),
+    axis.text.y = element_text(size = 8) ,                      
+    axis.text.x = element_text(size = 8, angle = 45, hjust = 1),
+    axis.title = element_text(size = 8),             
+    legend.title = element_text(size = 7),
+    legend.text = element_text(size = 7)
+  )
+
+KD_i_vs_e
+cor_r = cor(KD_dwnsm_filtered_for_candidates_lm_RNA_corr_RESULT1$log2_KD_initiation_corrected_v2,
+            KD_dwnsm_filtered_for_candidates_lm_RNA_corr_RESULT1$log2_KD_elongation_corrected_v2,
+            method = "pearson")
+
+
+ggsave("RNA_corr_init_vs_RNA_corr_elong_KD_in_KD.tiff", 
+       KD_i_vs_e,
+       width = 120, 
+       height = 80, 
+       units = "mm",
+       dpi = 600, 
+       compression = "lzw")
+
+```
+
+
+
+#log2fc
+
+```{r}
+MT_dwnsm_filtered_for_candidates_seq_WT_avgs= read.csv("./MT_dwnsm_filtered_for_candidates_seq_WT_avgs.csv")
+KD_dwnsm_filtered_for_candidates_seq_WT_avgs = read.csv("./KD_dwnsm_filtered_for_candidates_seq_WT_avgs.csv")
+
+
+FC_MT = MT_dwnsm_filtered_for_candidates_seq_WT_avgs %>% 
+  select(start_type, log2_FC_MT_WTavg13_rnaCorr) %>% 
+  group_by(start_type) %>% 
+  summarise(MT_avg = mean(log2_FC_MT_WTavg13_rnaCorr),
+            MT_sem  = sd(log2_FC_MT_WTavg13_rnaCorr) / sqrt(n()))
+
+FC_KD = KD_dwnsm_filtered_for_candidates_seq_WT_avgs %>% 
+  select(start_type, log2_FC_KD_WTavg1_rnaCorr) %>% 
+  group_by(start_type) %>% 
+  summarise(KD_avg = mean(log2_FC_KD_WTavg1_rnaCorr),
+            KD_sem  = sd(log2_FC_KD_WTavg1_rnaCorr) / sqrt(n()))
+
+avg_FC = inner_join(x = FC_MT,
+                       y = FC_KD,
+                       by = "start_type")
+
+avg_FC_long = pivot_longer(data = avg_FC,
+                           cols = c(MT_avg, MT_sem, KD_avg, KD_sem),
+                           names_to = c("condition", ".value"),
+                           names_sep = "_")
+
+avg_FC_long$start_type <- gsub("CDS_AUG", "CDS AUG",
+                                          avg_FC_long$start_type)
+
+avg_FC_long$start_type = factor(avg_FC_long$start_type,
+                                       levels = c("CDS AUG",
+                                                  "AUG",
+                                                  "ACG",
+                                                  "GUG",
+                                                  "AUU",
+                                                  "CUG",
+                                                  "AUA",
+                                                  "UUG",
+                                                  "AUC",
+                                                  "AAG",
+                                                  "AGG"))
+
+avg_FC = ggplot(data = avg_FC_long,
+                             mapping = aes(x = start_type,
+                                           y = avg,
+                                           fill = condition)) +
+  geom_hline(yintercept = 0, linewidth = 0.25, color = "black") +    
+  geom_bar(
+    stat = "identity",
+    position = position_dodge(width = 0.5),
+    width = 0.5,    # slightly wider bars
+    linewidth = 0.3,
+    color = "black")+
+  geom_errorbar(
+    aes(ymin = avg - sem, 
+        ymax = avg + sem),
+    position = position_dodge(width = 0.5),
+    width = 0.3,
+    linewidth = 0.3)+
+  scale_fill_manual(values = c("MT" = "white",
+                               "KD" = "grey"),
+                    name   = "Condition")+
+  labs(title = "Average Fold Change in Translation Initiation per Start Codon",
+       x = "Start Codon",
+       y = "Average Fold Change in Translation Initiation (log base 2)")+
+  scale_y_continuous(expand = expansion(mult = c(0.05, 0.05))) +
+  theme_bw(base_size = 7, base_family = "Helvetica") +
+  theme(
+    panel.grid = element_blank(), 
+    panel.border = element_rect(color = "black", fill = NA, linewidth = 0.4),
+    plot.title = element_text(size = 11),
+    axis.text.y = element_text(size = 8) ,                      
+    axis.text.x = element_text(size = 8, angle = 45, hjust = 1),
+    axis.title = element_text(size = 8),             
+    legend.title = element_text(size = 7),
+    legend.text = element_text(size = 7)
+  )
+
+
+avg_FC
+
+ggsave("avg_FC_NEWAVGS.tiff", 
+       avg_FC,
+       width = 120, 
+       height = 80, 
+       units = "mm",
+       dpi = 600, 
+       compression = "lzw")
+```
+
+
+#plot C5
+
+
+```{r}
+library(ggplot2)
+library(dplyr)
+library(ggrepel)
+
+
+
+MT_dwnsm_filtered_for_candidates_seq = read.csv("./MT_dwnsm_filtered_for_candidates_seq_lm_RNA_corr_RESULT2.csv")
+MT_dwnsm_filtered_for_candidates_seq_WT_avgs= read.csv("./MT_dwnsm_filtered_for_candidates_seq_WT_avgs.csv")
+
+gene_of_interest = "C5orf63"
+
+gene_df = MT_dwnsm_filtered_for_candidates_seq_WT_avgs %>% 
+  filter(GeneName.x == gene_of_interest) %>%
+  select(rel_pos, 
+         start_type, 
+         X5.UTRLength, 
+         corrected_init_log2fc_manual_avg,
+         frame)
+
+gene_df$start_or_stop[1:nrow(gene_df)] = "start codon"
+
+colnames(gene_df)[4] = "FC"
+
+utr_length = gene_df$X5.UTRLength[1]
+
+#making stop codon table: rel_pos, start_type, X5.UTRLength, FC, frame
+stop1_rel_pos = 43
+stop1_frame = (utr_length+1 - stop1_rel_pos)%%3
+stop1 = c(stop1_rel_pos, "UGA", utr_length, 0, stop1_frame, "stop codon")
+
+stop2_rel_pos = 96
+stop2_frame = (utr_length+1 - stop2_rel_pos)%%3
+stop2 = c(stop2_rel_pos, "UGA", utr_length, 0, stop2_frame, "stop codon")
+
+stop3_rel_pos = 108
+stop3_frame = (utr_length+1 - stop3_rel_pos)%%3
+stop3 = c(stop3_rel_pos, "UAA", utr_length, 0, stop3_frame, "stop codon")
+
+
+stop4_rel_pos = 158
+stop4_frame = (utr_length+1 - stop4_rel_pos)%%3
+stop4 = c(stop4_rel_pos, "UAA", utr_length, 0, stop4_frame, "stop codon")
+
+gene_df = rbind(gene_df,
+                stop1,
+                stop2,
+                stop3,
+                stop4)
+
+
+#LV reported TE FC of -0.57 for C5
+TE_FC_C5 = -0.57
+
+TE_row = c(utr_length+1, "AUG", utr_length, TE_FC_C5, 0, "CDS start")
+
+gene_df = rbind(gene_df,
+                TE_row)
+
+gene_df = gene_df %>%
+  mutate(rel_pos = as.numeric(as.character(rel_pos)),
+         FC = as.numeric(as.character(FC)),
+         frame = factor(frame, levels = c(0, 1, 2)),
+         marker = dplyr::case_when(
+           grepl("stop", start_or_stop, ignore.case = TRUE) ~ "Stop",
+           grepl("CDS",  start_or_stop, ignore.case = TRUE) ~ "CDS Start",
+           TRUE ~ "Start"),
+         point_label = paste0(start_type, "\nframe ", frame))
+
+cols = c("0" = "#1E6B3A", "1" = "#A75D12", "2" = "#8B2E2E")   # Okabe–Ito
+shp  = c("Start" = 16, "Stop" = 4,   "CDS AUG" = 18)
+szs  = c("Start" = 3,  "Stop" = 2.6, "CDS AUG" = 5)
+
+starts = gene_df[gene_df$start_or_stop == "start codon", ]
+stops  = gene_df[gene_df$start_or_stop == "stop codon", ]
+cdsrow = gene_df[gene_df$start_or_stop == "CDS start", ]
+stopifnot(nrow(cdsrow) == 1)
+cds = cdsrow$rel_pos; te = cdsrow$FC
+starts$laby = starts$FC + ifelse(starts$FC >= 0, 0.18, -0.18)
+
+pts = gene_df
+pts$marker = factor(c("start codon" = "Start",
+                      "stop codon"  = "Stop",
+                      "CDS start"   = "CDS AUG")[pts$start_or_stop],
+                    levels = c("Start", "Stop", "CDS AUG"))
+stopifnot(!any(is.na(pts$marker)))
+
+frames_present  = sort(unique(as.character(pts$frame)))
+markers_present = levels(droplevels(pts$marker))
+
+lab = c("0" = "frame 0", "1" = "frame 1", "2" = "frame 2")
+mlab = c("Start" = "start codon", "Stop" = "stop codon", "CDS AUG" = "CDS AUG")
+
+p = ggplot() +
+  annotate("rect", xmin = min(gene_df$rel_pos) - 8, xmax = cds,
+           ymin = -Inf, ymax = Inf, fill = "#EAF2F4") +
+  geom_vline(xintercept = cds, linetype = "dashed", color = cols[["0"]]) +
+  geom_vline(data = stops, aes(xintercept = rel_pos, color = frame),
+             linetype = "dotted", linewidth = 0.4, show.legend = FALSE) +
+  geom_hline(yintercept = 0, color = "black", linewidth = 0.4) +
+  geom_segment(data = starts, aes(x = rel_pos, xend = rel_pos, y = 0,
+                                  yend = FC, color = frame),
+               linewidth = 1, show.legend = FALSE) +
+  geom_point(data = pts, aes(x = rel_pos, y = FC, color = frame,
+                             shape = marker, size = marker), stroke = 1.1) +
+  geom_text(data = starts, aes(x = rel_pos, y = laby, label = start_type),
+            size = 3, color = "black", family = "Arial") +
+  annotate("text", x = cds, y = Inf, label = "AUG (CDS start)",
+           vjust = 1.4, hjust = 0.5, size = 3, fontface = "bold", family = "Arial") +
+  scale_color_manual(values = cols, name = "Frame:",
+                     limits = frames_present, labels = unname(lab[frames_present])) +
+  scale_shape_manual(values = shp, name = "Codon:",
+                     limits = markers_present, labels = unname(mlab[markers_present])) +
+  scale_size_manual(values = szs, guide = "none") +
+  guides(color = guide_legend(order = 1, override.aes = list(shape = 16, size = 3)),
+         shape = guide_legend(order = 2,
+                              override.aes = list(color = "black",
+                                                  size = unname(szs[markers_present])))) +
+  scale_x_continuous(expand = expansion(mult = c(0.03, 0.13))) +
+  scale_y_continuous(expand = expansion(mult = c(0.05, 0.12))) +
+  labs(title = gene_of_interest,
+       x = "position (nt from 5\u2032 end)", y = "log2 fold-change (mutant vs WT)") +
+  theme_classic(base_size = 12, base_family = "Arial") +
+  theme(text          = element_text(family = "Arial", color = "black"),
+        plot.title    = element_text(face = "bold.italic", size = 15, color = "black"),
+        plot.subtitle = element_text(size = 8, color = "black"),
+        axis.title    = element_text(color = "black"),
+        axis.text     = element_text(color = "black"),
+        axis.line     = element_line(color = "black"),
+        axis.ticks    = element_line(color = "black"),
+        legend.text   = element_text(color = "black"),
+        legend.title  = element_text(color = "black"),
+        legend.position = "bottom",
+        legend.box    = "horizontal")
+
+print(p)
+
+file_name = paste0(gene_of_interest,
+                  "_gene_plot.tiff")
+
+ggsave(file_name, 
+       p,
+       width = 7, 
+       height = 3.6,
+       units = "in", 
+       dpi = 300,
+       device = "tiff",
+       compression = "lzw")
+```
+
+
+#plot NSUN2
+
+
+```{r}
+library(ggplot2)
+library(dplyr)
+library(ggrepel)
+
+
+
+MT_dwnsm_filtered_for_candidates_seq = read.csv("./MT_dwnsm_filtered_for_candidates_seq_lm_RNA_corr_RESULT2.csv")
+MT_dwnsm_filtered_for_candidates_seq_WT_avgs= read.csv("./MT_dwnsm_filtered_for_candidates_seq_WT_avgs.csv")
+
+gene_of_interest = "NSUN2"
+
+gene_df = MT_dwnsm_filtered_for_candidates_seq_WT_avgs %>% 
+  filter(GeneName.x == gene_of_interest) %>%
+  select(rel_pos, 
+         start_type, 
+         X5.UTRLength, 
+         corrected_init_log2fc_manual_avg,
+         frame) %>% 
+  filter(start_type != "CDS_AUG")
+
+gene_df$start_or_stop[1:nrow(gene_df)] = "start codon"
+
+colnames(gene_df)[4] = "FC"
+
+utr_length = gene_df$X5.UTRLength[1]
+
+
+
+
+#making stop codon table: rel_pos, start_type, X5.UTRLength, FC, frame
+stop1_rel_pos = 2
+stop1_frame = (utr_length+1 - stop1_rel_pos)%%3
+stop1 = c(stop1_rel_pos, "UAG", utr_length, 0, stop1_frame, "stop codon")
+
+stop2_rel_pos = 8
+stop2_frame = (utr_length+1 - stop2_rel_pos)%%3
+stop2 = c(stop2_rel_pos, "UAG", utr_length, 0, stop2_frame, "stop codon")
+
+gene_df = rbind(gene_df,
+                stop1,
+                stop2)
+
+
+#LV reported TE FC of -0.57 for C5
+TE_FC_C5 = 0.071261922
+
+TE_row = c(utr_length+1, "AUG", utr_length, TE_FC_C5, 0, "CDS start")
+
+gene_df = rbind(gene_df,
+                TE_row)
+
+gene_df = gene_df %>%
+  mutate(rel_pos = as.numeric(as.character(rel_pos)),
+         FC = as.numeric(as.character(FC)),
+         frame = factor(frame, levels = c(0, 1, 2)),
+         marker = dplyr::case_when(
+           grepl("stop", start_or_stop, ignore.case = TRUE) ~ "Stop",
+           grepl("CDS",  start_or_stop, ignore.case = TRUE) ~ "CDS Start",
+           TRUE ~ "Start"),
+         point_label = paste0(start_type, "\nframe ", frame))
+
+
+cols = c("0" = "#1E6B3A", "1" = "#A75D12", "2" = "#8B2E2E")   # Okabe–Ito
+shp  = c("Start" = 16, "Stop" = 4,   "CDS AUG" = 18)
+szs  = c("Start" = 3,  "Stop" = 2.6, "CDS AUG" = 5)
+
+starts = gene_df[gene_df$start_or_stop == "start codon", ]
+stops  = gene_df[gene_df$start_or_stop == "stop codon", ]
+cdsrow = gene_df[gene_df$start_or_stop == "CDS start", ]
+stopifnot(nrow(cdsrow) == 1)
+cds = cdsrow$rel_pos; te = cdsrow$FC
+starts$laby = starts$FC + ifelse(starts$FC >= 0, 0.18, -0.18)
+
+pts = gene_df
+pts$marker = factor(c("start codon" = "Start",
+                      "stop codon"  = "Stop",
+                      "CDS start"   = "CDS AUG")[pts$start_or_stop],
+                    levels = c("Start", "Stop", "CDS AUG"))
+stopifnot(!any(is.na(pts$marker)))
+
+frames_present  = sort(unique(as.character(pts$frame)))
+markers_present = levels(droplevels(pts$marker))
+
+lab = c("0" = "frame 0", "1" = "frame 1", "2" = "frame 2")
+mlab = c("Start" = "start codon", "Stop" = "stop codon", "CDS AUG" = "CDS AUG")
+
+p = ggplot() +
+  annotate("rect", xmin = min(gene_df$rel_pos) - 8, xmax = cds,
+           ymin = -Inf, ymax = Inf, fill = "#EAF2F4") +
+  geom_vline(xintercept = cds, linetype = "dashed", color = cols[["0"]]) +
+  geom_vline(data = stops, aes(xintercept = rel_pos, color = frame),
+             linetype = "dotted", linewidth = 0.4, show.legend = FALSE) +
+  geom_hline(yintercept = 0, color = "black", linewidth = 0.4) +
+  geom_segment(data = starts, aes(x = rel_pos, xend = rel_pos, y = 0,
+                                  yend = FC, color = frame),
+               linewidth = 1, show.legend = FALSE) +
+  geom_point(data = pts, aes(x = rel_pos, y = FC, color = frame,
+                             shape = marker, size = marker), stroke = 1.1) +
+  geom_text(data = starts, aes(x = rel_pos, y = laby, label = start_type),
+            size = 3, color = "black", family = "Arial") +
+  annotate("text", x = cds, y = Inf, label = "AUG (CDS start)",
+           vjust = 1.4, hjust = 0.5, size = 3, fontface = "bold", family = "Arial") +
+  scale_color_manual(values = cols, name = "Frame:",
+                     limits = frames_present, labels = unname(lab[frames_present])) +
+  scale_shape_manual(values = shp, name = "Codon:",
+                     limits = markers_present, labels = unname(mlab[markers_present])) +
+  scale_size_manual(values = szs, guide = "none") +
+  guides(color = guide_legend(order = 1, override.aes = list(shape = 16, size = 3)),
+         shape = guide_legend(order = 2,
+                              override.aes = list(color = "black",
+                                                  size = unname(szs[markers_present])))) +
+  scale_x_continuous(expand = expansion(mult = c(0.03, 0.13))) +
+  scale_y_continuous(expand = expansion(mult = c(0.05, 0.12))) +
+  labs(title = gene_of_interest,
+       x = "position (nt from 5\u2032 end)", y = "log2 fold-change (mutant vs WT)") +
+  theme_classic(base_size = 12, base_family = "Arial") +
+  theme(text          = element_text(family = "Arial", color = "black"),
+        plot.title    = element_text(face = "bold.italic", size = 15, color = "black"),
+        plot.subtitle = element_text(size = 8, color = "black"),
+        axis.title    = element_text(color = "black"),
+        axis.text     = element_text(color = "black"),
+        axis.line     = element_line(color = "black"),
+        axis.ticks    = element_line(color = "black"),
+        legend.text   = element_text(color = "black"),
+        legend.title  = element_text(color = "black"),
+        legend.position = "bottom",
+        legend.box    = "horizontal")
+
+print(p)
+
+file_name = paste0(gene_of_interest,
+                  "_gene_plot.tiff")
+
+
+ggsave(file_name, 
+       p,
+       width = 7, 
+       height = 3.6,
+       units = "in", 
+       dpi = 300,
+       device = "tiff",
+       compression = "lzw")
+```
+
+
+
+#end
+
